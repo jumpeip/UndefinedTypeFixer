@@ -112,6 +112,15 @@ final class Records {
 			if (n.info == null) n.info = i;
 			named.put(i, n);
 		}
+		for (FunctionFacts f : facts) {
+			for (Root r : f.records) {
+				Classes.Info c = r.stores.isEmpty() ? null : classOf(r, classes);
+				if (c == null) continue;
+				for (RecordFacts.Store s : r.stores) {
+					if (classes.isVbtable(s.table())) classes.vbtable(c, s.offset(), s.table());
+				}
+			}
+		}
 		merge(facts);
 	}
 
@@ -145,6 +154,13 @@ final class Records {
 		for (Address a : r.vftables.getOrDefault(0, Set.of())) {
 			Classes.Table t = classes.tables.get(a);
 			if (t != null && t.offset == 0) found.add(t.owner);
+		}
+		// with virtual bases the table sits at an offset that is read at run time
+		if (found.isEmpty() && r.stores.stream().anyMatch(s -> classes.isVbtable(s.table()))) {
+			for (Address a : r.loose) {
+				Classes.Table t = classes.tables.get(a);
+				if (t != null) found.add(t.owner);
+			}
 		}
 		return Classes.mostDerived(found);
 	}
@@ -245,7 +261,9 @@ final class Records {
 		}
 		for (Classes.Info i : classes.all) {       // their first parameter is the object
 			if (i.primary() == null) continue;
-			for (Function f : i.primary().functions) of(Key.param(f.getEntryPoint(), 0));
+			for (Function f : i.primary().functions) {
+				if (f != null) of(Key.param(f.getEntryPoint(), 0));
+			}
 		}
 		gatherClasses();
 		for (int round = 0; round < 12; round++) {
@@ -438,7 +456,7 @@ final class Records {
 			Kind k = find(n.kind);
 			for (Classes.Base b : i.bases) {
 				Named bn = named.get(b.info());
-				if (b.virtual() || bn.kind == null || bn == n) continue;
+				if (b.offset() < 0 || bn.kind == null || bn == n) continue;
 				Kind from = find(bn.kind);
 				if (from == k) continue;
 				int at = b.offset();
@@ -746,11 +764,12 @@ final class Records {
 				vtables.put(t.offset, tableType(t));
 				k.vftables.add(t.offset);
 			}
+			for (int o : classes.vbtablesOf(k.named.info).keySet()) k.vftables.add(o);
 		}
 		List<Part> parts = parts(k);
 		int len = k.extent();
 		for (Part p : parts) len = Math.max(len, p.offset + p.type.getLength());
-		for (int o : vtables.keySet()) len = Math.max(len, o + ptrSize);
+		for (int o : k.vftables) len = Math.max(len, o + ptrSize);
 		// what operator new was asked for is the size, if all agree and nothing lies behind it
 		if (k.allocated.size() == 1 && k.allocated.first() >= len) len = k.allocated.first();
 		len = roundUp(len);
@@ -764,6 +783,11 @@ final class Records {
 		BitSet used = new BitSet();
 		vtables.forEach((o, t) -> put(k, o, Types.pointerTo(t, ptrSize, dtm), ptrSize,
 			o == 0 ? "vftable" : "vftable_0x" + Integer.toHexString(o), used));
+		if (k.named != null && k.named.info != null) {
+			classes.vbtablesOf(k.named.info).forEach((o, a) -> put(k, o, Types.pointerTo(
+				IntegerDataType.dataType, ptrSize, dtm), ptrSize,
+				o == 0 ? "vbtable" : "vbtable_0x" + Integer.toHexString(o), used));
+		}
 		for (Part p : parts) put(k, p.offset, p.type, p.type.getLength(), null, used);
 		List<Integer> offsets = new ArrayList<>();
 		k.fields.forEach((o, f) -> {

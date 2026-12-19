@@ -15,6 +15,7 @@ import ghidra.util.task.TaskMonitor;
 /** Runs {@link TypeFixer} once every other analyzer is done. */
 public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 
+	static final int PRIORITY = Integer.MAX_VALUE;
 	static final String NAME = "Undefined Type Fixer";
 	private static final String DESCRIPTION =
 		"Runs after all other analyzers. Decompiles every function and replaces undefined " +
@@ -32,6 +33,7 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 	static final String OPT_GLOBALS = "Fix global variables";
 	static final String OPT_STRUCTS = "Create structures";
 	static final String OPT_CLASSES = "Recover classes from RTTI";
+	static final String OPT_NOTES = "Bookmark constructors and destructors";
 	static final String OPT_STD = "Recognize std::string and std::vector";
 	static final String OPT_RETYPE = "Replace vague types set by other analyzers with structures";
 	static final String OPT_FALLBACK = "Use integers when nothing is known";
@@ -43,7 +45,7 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 	public UndefinedTypeAnalyzer() {
 		super(NAME, DESCRIPTION, AnalyzerType.FUNCTION_ANALYZER);
 		// Well behind LOW_PRIORITY, the default of analyzers that do not choose one
-		setPriority(new AnalysisPriority("LAST", Integer.MAX_VALUE));
+		setPriority(new AnalysisPriority("LAST", PRIORITY));
 		setDefaultEnablement(true);
 		setSupportsOneTimeAnalysis();
 	}
@@ -107,9 +109,13 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 			"Create a structure for pointers accessed at fixed offsets and use it wherever the " +
 				"same object is passed. They are put in the category " + Records.CATEGORY + ".");
 		o.registerOption(OPT_CLASSES, cfg.classes, null,
-			"Microsoft C++ only. Fill in the structure of every class with a virtual function " +
-				"table, including inherited members, and turn unnamed virtual functions, " +
-				"constructors and destructors into __thiscall methods. Needs the RTTI analyzer.");
+			"Microsoft, GCC and Clang C++. Fill in the structure of every class with a virtual " +
+				"function table, including inherited members, and turn unnamed virtual " +
+				"functions, constructors and destructors into __thiscall methods. Creates " +
+				"functions that only a table refers to, and corrects constructors that " +
+				"Function ID took for another class's. Microsoft programs need the RTTI analyzer.");
+		o.registerOption(OPT_NOTES, cfg.annotate, null,
+			"Also adds a comment where a constructor or destructor was inlined.");
 		o.registerOption(OPT_STD, cfg.stdTypes, null,
 			"Microsoft C++ only. Recognized by how the members are used.");
 		o.registerOption(OPT_RETYPE, cfg.retypeAnalysis, null,
@@ -140,6 +146,7 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 		cfg.globals = o.getBoolean(OPT_GLOBALS, cfg.globals);
 		cfg.structures = o.getBoolean(OPT_STRUCTS, cfg.structures);
 		cfg.classes = o.getBoolean(OPT_CLASSES, cfg.classes);
+		cfg.annotate = o.getBoolean(OPT_NOTES, cfg.annotate);
 		cfg.stdTypes = o.getBoolean(OPT_STD, cfg.stdTypes);
 		cfg.retypeAnalysis = o.getBoolean(OPT_RETYPE, cfg.retypeAnalysis);
 		cfg.integerFallback = o.getBoolean(OPT_FALLBACK, cfg.integerFallback);

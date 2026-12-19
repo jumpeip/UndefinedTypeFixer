@@ -3,6 +3,7 @@ package undeffix;
 import java.io.PrintWriter;
 import java.util.*;
 
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.decompiler.*;
 import ghidra.app.decompiler.parallel.DecompilerCallback;
 import ghidra.app.decompiler.parallel.ParallelDecompiler;
@@ -40,6 +41,8 @@ public final class TypeFixer {
 		public boolean retypeAnalysis = false;
 		/** Classes, their virtual function tables and methods, from RTTI. */
 		public boolean classes = true;
+		/** Bookmarks at constructors and destructors, comments where they were inlined. */
+		public boolean annotate = true;
 		/** std::string and std::vector, from the way their members are used. */
 		public boolean stdTypes = true;
 		public boolean integerFallback = false;
@@ -50,6 +53,8 @@ public final class TypeFixer {
 		public int functions, failed, inconsistent, rounds;
 		public int params, returns, voids, locals, stack, globals, fallback;
 		public int structures, structureUses, classes, methods, stdTypes;
+		/** Functions nobody had found, and wrong Function ID names replaced. */
+		public int created, renamed;
 		public int openParams, openReturns, openLocals, openGlobals;
 
 		public int fixed() {
@@ -67,7 +72,8 @@ public final class TypeFixer {
 				functions, rounds, params, returns, voids, locals, stack, globals,
 				fallback > 0 ? " (" + fallback + " by size only)" : "", structures,
 				classes, methods, stdTypes, structureUses, openParams, openReturns,
-				openLocals, openGlobals, failed > 0 ? "; " + failed + " did not decompile" : "",
+				openLocals, openGlobals, (created > 0 ? "; found " + created + " missed functions" : "") +
+					(renamed > 0 ? "; corrected " + renamed + " Function ID names" : "") + (failed > 0 ? "; " + failed + " did not decompile" : ""),
 				inconsistent > 0 ? "; " + inconsistent + " skipped (unreliable parameters)" : "");
 		}
 	}
@@ -94,6 +100,7 @@ public final class TypeFixer {
 
 	// ------------------------------------------------------------------ driver
 	public void run(AddressSetView set) throws CancelledException {
+		set = readClasses(set);
 		List<Function> scope = new ArrayList<>();
 		for (Function f : program.getFunctionManager().getFunctions(set, true)) {
 			if (eligible(f)) scope.add(f);
@@ -159,6 +166,32 @@ public final class TypeFixer {
 		countOpen(solver);
 	}
 
+	/** Reads the RTTI. Returns the set, plus functions found on the way. */
+	private AddressSetView readClasses(AddressSetView set) throws CancelledException {
+		monitor.setMessage("Undefined types: classes");
+		boolean on = cfg.structures && cfg.classes;
+		classes = new Classes(program, on, cfg.dryRun, on && isWholeProgram(set), monitor);
+		phase("read RTTI, " + classes.all.size() + " classes");
+		stats.created = classes.created.size();
+		if (classes.created.isEmpty()) return set;
+		AddressSet all = new AddressSet(set);
+		for (Function f : classes.created) {
+			note("CREATED", f, "", null, null, "found through a virtual function table");
+			all.add(f.getBody());
+		}
+		// other analyzers look at them first; this one has the last priority
+		AutoAnalysisManager.getAnalysisManager(program)
+				.waitForAnalysis(UndefinedTypeAnalyzer.PRIORITY, monitor);
+		return all;
+	}
+
+	/** Not after the user disassembled one more function, nor on a selection. */
+	private boolean isWholeProgram(AddressSetView set) {
+		int in = 0;
+		for (Function f : program.getFunctionManager().getFunctions(set, true)) in++;
+		return in * 2 > program.getFunctionManager().getFunctionCount();
+	}
+
 	// ------------------------------------------------------------------ structures
 	/** Types for values used as records; preferred over anything vague. */
 	private Map<Key, DataType> records = Map.of();
@@ -168,7 +201,6 @@ public final class TypeFixer {
 
 	private Set<Address> structures(TypeSolver solver) throws CancelledException {
 		monitor.setMessage("Undefined types: structures");
-		classes = new Classes(program, cfg.classes);
 		StdTypes std = new StdTypes(program, cfg.stdTypes, cfg.dryRun);
 		Records rec = new Records(program, facts.values(), classes, std, cfg.dryRun, (g, size) -> {
 			TypeSolver.Result r = solver.get(g, cfg.minStrength);
@@ -199,40 +231,90 @@ public final class TypeFixer {
 	/** Virtual functions, constructors and destructors become methods of their class. */
 	private Set<Address> methods() throws CancelledException {
 		Set<Address> changed = new TreeSet<>();
+		Map<Address, RecordFacts.Root> selves = new HashMap<>();
+		for (FunctionFacts ff : facts.values()) {
+			RecordFacts.Root r = self(ff);
+			if (r != null) selves.put(ff.entry, r);
+		}
+		Map<Address, Classes.Info> builds = new HashMap<>();
+		selves.forEach((a, r) -> {
+			Classes.Info c = Records.classOf(r, classes);
+			if (c != null) builds.put(a, c);
+		});
+		Set<Address> deleting = deletingDestructors(selves);
 		for (FunctionFacts ff : facts.values()) {
 			monitor.checkCancelled();
 			Function f = program.getFunctionManager().getFunctionAt(ff.entry);
 			if (f == null) continue;
-			RecordFacts.Root self = null;
-			Key first = Key.param(ff.entry, 0);
-			for (RecordFacts.Root r : ff.records) {
-				if (r.links.contains(first)) self = r;
-			}
-			Classes.Info stored = self == null ? null : Records.classOf(self, classes);
+			RecordFacts.Root self = selves.get(ff.entry);
+			Classes.Info stored = builds.get(ff.entry);
 			Classes.Info owner = classes.ownerOf(f);
-			boolean frees = calls(ff, "operator_delete") || calls(ff, "free");
+			Classes.Info whole = adjusted(self);
+			if (whole != null) {
+				annotate(ff, null, false, true);
+				try {
+					// the name only: "this" would be the wrong pointer
+					if (f.getSymbol().getSource() == SourceType.DEFAULT) {
+						f.setName(ff.params.size() > 1 ? "scalar_deleting_destructor"
+								: "~" + whole.namespace.getName(), SourceType.ANALYSIS);
+						f.setParentNamespace(whole.namespace);
+						stats.methods++;
+						changed.add(ff.entry);
+						note("METHOD", f, "adjusted", null, null, whole.name);
+						bookmark(f.getEntryPoint(), "Destructor of " + whole.name);
+					}
+				}
+				catch (InvalidInputException | DuplicateNameException |
+						CircularDependencyException e) {
+					note("FAILED", f, "method of " + whole.name, null, null, e.getMessage());
+				}
+				continue;
+			}
+			boolean frees = frees(ff), constructor = false, destructor = false;
 			String name;
 			if (owner != null) {
 				// with inlined base destructors only the last, outermost table may be left
-				boolean destroys = stored != null && owner.derivesFrom(stored);
-				name = !destroys ? "vfunc_" + classes.slotOf(f)
-						: frees || ff.params.size() > 1 ? "scalar_deleting_destructor"
-								: "~" + owner.namespace.getName();
+				destructor = stored != null && owner.derivesFrom(stored) ||
+					deleting.contains(ff.entry) || deleting.contains(nextSlot(owner, f));
+				if (!destructor) {
+					name = clones(ff, owner, builds) ? "clone" : "vfunc_" + classes.slotOf(f);
+				}
+				else if (classes.itanium) {
+					name = deleting.contains(ff.entry) ? "deleting_destructor"
+							: "~" + owner.namespace.getName();
+				}
+				else {
+					name = calls(ff, "eh_vector_destructor") || calls(ff, "_eh_vector_destructor")
+							? "vector_deleting_destructor"
+							: frees || ff.params.size() > 1 ? "scalar_deleting_destructor"
+									: "~" + owner.namespace.getName();
+				}
 			}
-			else if (stored != null && !classes.isVirtual(f)) {
+			else if (stored != null && !classes.isVirtual(f) &&
+				self.members.keySet().stream().noneMatch(o -> o < 0)) {
 				owner = stored;
 				String c = owner.namespace.getName();
-				// Microsoft constructors always return the object, destructors never do
-				name = self.links.contains(Key.ret(ff.entry)) && !frees ? c : "~" + c;
+				frees = freesObject(self);         // not just some string of its own
+				constructor = isConstructor(ff, self, stored, frees, builds);
+				destructor = !constructor;
+				name = constructor ? c
+						: frees && ff.params.size() > 1 ? "scalar_deleting_destructor" : "~" + c;
 			}
 			else {
+				annotate(ff, null, false, false);
 				continue;
 			}
+			annotate(ff, self, constructor, destructor);
 			try {
+				if (constructor) repairName(f, owner, name);
 				if (makeMethod(f, owner, name)) {
 					stats.methods++;
 					changed.add(ff.entry);
 					note("METHOD", f, "", null, null, owner.name);
+				}
+				if (constructor || destructor) {
+					bookmark(f.getEntryPoint(), (constructor ? "Constructor" : "Destructor") +
+						" of " + owner.name);
 				}
 			}
 			catch (InvalidInputException | DuplicateNameException | CircularDependencyException |
@@ -241,6 +323,180 @@ public final class TypeFixer {
 			}
 		}
 		return changed;
+	}
+
+	private static RecordFacts.Root self(FunctionFacts ff) {
+		Key first = Key.param(ff.entry, 0);
+		for (RecordFacts.Root r : ff.records) {
+			if (r.links.contains(first)) return r;
+		}
+		return null;
+	}
+
+	private boolean isConstructor(FunctionFacts ff, RecordFacts.Root self, Classes.Info c,
+			boolean frees, Map<Address, Classes.Info> builds) {
+		if (frees) return false;
+		// Microsoft constructors say where the virtual bases are, destructors only look it up
+		if (!classes.itanium && hasVirtualBase(c)) {
+			return self.stores.stream().anyMatch(s -> classes.isVbtable(s.table()));
+		}
+		// Microsoft constructors return the object, destructors never do
+		if (!classes.itanium && self.links.contains(Key.ret(ff.entry))) return true;
+		// what a member points to is freed at the end of its life, not at the start
+		for (RecordFacts.Root r : ff.records) {
+			if (r.from == self && freesObject(r)) return false;
+		}
+		// destructors have no arguments
+		if (ff.params.size() > 1) return true;
+		// bases are constructed before the table is set, and destroyed after it
+		Address stored = null;
+		for (RecordFacts.Store s : self.stores) {
+			if (classes.tables.containsKey(s.table()) &&
+				(stored == null || s.at().compareTo(stored) < 0)) stored = s.at();
+		}
+		Classes.Info called = self.firstCallee == null ? null : builds.get(self.firstCallee);
+		boolean base = called != null && called != c && c.derivesFrom(called);
+		if (base && stored != null) return self.firstCall.compareTo(stored) < 0;
+		// GCC destructors of classes with virtual functions are nearly always virtual themselves
+		return classes.itanium;
+	}
+
+	private static boolean hasVirtualBase(Classes.Info c) {
+		return c.bases.stream().anyMatch(Classes.Base::virtual);
+	}
+
+	/** GCC puts two destructors next to each other; the second one also frees the object. */
+	private Set<Address> deletingDestructors(Map<Address, RecordFacts.Root> selves) {
+		Set<Address> out = new HashSet<>();
+		if (!classes.itanium) return out;
+		for (Classes.Info i : classes.all) {
+			Classes.Table t = i.primary();
+			if (t == null) continue;
+			for (int n = 1; n < t.functions.size(); n++) {
+				Function d = t.functions.get(n);
+				if (d == null) continue;
+				Address a = d.getEntryPoint();
+				Function jump = d.isThunk() ? d.getThunkedFunction(true) : null;
+				if (jump != null && isDelete(jump.getName())) {
+					out.add(a);                    // nothing to destroy: frees it and that is all
+					continue;
+				}
+				RecordFacts.Root r = selves.get(a);
+				FunctionFacts ff = facts.get(a);
+				if (r == null || ff == null || ff.params.size() != 1) continue;
+				if (freesObject(r)) out.add(a);
+			}
+		}
+		return out;
+	}
+
+	private boolean freesObject(RecordFacts.Root r) {
+		for (Key k : r.links) {
+			Function to = k.kind() != Key.Kind.PARAM || k.slot() != 0 ? null
+					: program.getFunctionManager().getFunctionAt(k.addr());
+			if (to != null && isDelete(to.getName())) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Class of a destructor that gets a pointer to a (virtual) base inside its object, so that the
+	 * object itself starts before it. Null for everything else.
+	 */
+	private Classes.Info adjusted(RecordFacts.Root self) {
+		RecordFacts.Store first = null;
+		for (RecordFacts.Store s : self == null ? List.<RecordFacts.Store>of() : self.stores) {
+			if (s.offset() < 0 && classes.tables.containsKey(s.table()) &&
+				(first == null || s.offset() < first.offset())) first = s;
+		}
+		return first == null ? null : classes.tables.get(first.table()).owner;
+	}
+
+	private Address nextSlot(Classes.Info owner, Function f) {
+		Classes.Table t = owner.primary();
+		int n = classes.slotOf(f) + 1;
+		return t == null || n >= t.functions.size() || t.functions.get(n) == null ? null : t.functions.get(n).getEntryPoint();
+	}
+
+	/** Returns a new object of its own class. */
+	private boolean clones(FunctionFacts ff, Classes.Info owner, Map<Address, Classes.Info> builds) {
+		for (RecordFacts.Root r : ff.records) {
+			Set<RecordFacts.Root> from = new LinkedHashSet<>(r.joined);
+			from.add(r);
+			// the decompiler overlooks a result that no caller seems to want: then it is made for
+			// nothing, as far as one can see
+			boolean lost = ff.returnType instanceof VoidDataType && ff.params.size() == 1 &&
+				r.links.stream().allMatch(k -> k.kind() == Key.Kind.RETURN);
+			if (!lost && !r.links.contains(Key.ret(ff.entry))) continue;
+			for (RecordFacts.Root o : from) {
+				if (o.fresh < program.getDefaultPointerSize()) continue;
+				Classes.Info c = Records.classOf(o, classes);
+				for (Key k : o.links) {
+					if (c == null && k.kind() == Key.Kind.PARAM && k.slot() == 0) {
+						c = builds.get(k.addr());
+					}
+				}
+				if (c == owner) return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isDelete(String name) {
+		return name.startsWith("operator_delete") || name.startsWith("operator.delete") ||
+			name.equals("free");
+	}
+
+	private boolean frees(FunctionFacts ff) {
+		return calls(ff, "operator_delete") || calls(ff, "operator.delete") || calls(ff, "free");
+	}
+
+	/**
+	 * Function ID often finds the same small constructor in several classes and takes the wrong
+	 * one. The table it stores is proof of the right one.
+	 */
+	private void repairName(Function f, Classes.Info c, String name)
+			throws InvalidInputException, DuplicateNameException, CircularDependencyException {
+		if (f.getSymbol().getSource() != SourceType.ANALYSIS) return;
+		String now = f.getName().replaceFirst("^FID_conflict:", ""), old = f.getName(true);
+		boolean conflict = !now.equals(f.getName());
+		Namespace ns = f.getParentNamespace();
+		if (ns.equals(c.namespace)) return;
+		boolean special = ns instanceof GhidraClass &&
+			now.replaceFirst("^~", "").equals(ns.getName().replaceFirst("<.*", ""));
+		if (!special && !conflict) return;
+		for (Classes.Info i : classes.all) {       // also right if c is only its inlined base
+			if (i.namespace.equals(ns) && i.derivesFrom(c)) return;
+		}
+		f.setName(name, SourceType.ANALYSIS);
+		f.setParentNamespace(c.namespace);
+		stats.renamed++;
+		note("RENAMED", f, "", null, null, "was " + old);
+	}
+
+	/** Says where constructors and destructors were inlined. */
+	private void annotate(FunctionFacts ff, RecordFacts.Root self, boolean constructor,
+			boolean destructor) {
+		if (!cfg.annotate) return;
+		for (RecordFacts.Root r : ff.records) {
+			Classes.Info own = r == self ? Records.classOf(r, classes) : null;
+			for (RecordFacts.Store s : r.stores) {
+				Classes.Table t = classes.tables.get(s.table());
+				if (t == null || t.offset != 0 || t.owner == own) continue;
+				String what = r != self ? "constructor or destructor"
+						: constructor ? "constructor" : destructor ? "destructor"
+								: "constructor or destructor";
+				Listing l = program.getListing();
+				if (l.getComment(CommentType.PRE, s.at()) == null) {
+					l.setComment(s.at(), CommentType.PRE, "inlined " + what + " of " + t.owner.name);
+				}
+			}
+		}
+	}
+
+	private void bookmark(Address a, String text) {
+		if (!cfg.annotate) return;
+		program.getBookmarkManager().setBookmark(a, BookmarkType.ANALYSIS, "Recovered class", text);
 	}
 
 	private boolean calls(FunctionFacts ff, String name) {
@@ -313,7 +569,8 @@ public final class TypeFixer {
 				DataTypeComponent c = s.getComponentAt(i * program.getDefaultPointerSize());
 				if (c == null || !Types.isGenericPointer(c.getDataType())) continue;
 				Function f = t.functions.get(i);
-				if (f.getName().contains("purecall")) f = implementation(t, i);
+				if (f == null) continue;
+				if (f.getName().contains("purecall") || f.getName().contains("pure_virtual")) f = implementation(t, i);
 				if (f == null || f.getSignatureSource() == SourceType.DEFAULT) continue;
 				String name = f.getSymbol().getSource() == SourceType.DEFAULT ? "vfunc_" + i
 						: f.getName();

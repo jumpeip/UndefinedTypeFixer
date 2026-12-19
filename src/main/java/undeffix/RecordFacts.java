@@ -28,12 +28,20 @@ final class RecordFacts {
 		Structure placeholder;                     // or its name only, from a mangled symbol
 		/** Virtual function tables stored into it, by offset. */
 		final Map<Integer, Set<Address>> vftables = new HashMap<>(0);
+		/** The same in program order, at fixed offsets. */
+		final List<Store> stores = new ArrayList<>(0);
+		/** Tables stored where a virtual base offset says. */
+		final Set<Address> loose = new LinkedHashSet<>(0);
+		/** First call that gets this object as its first argument. */
+		Address firstCall;
+		Address firstCallee;
 		/** Address of a member (offset) handed to a parameter. */
 		final Map<Integer, Set<Key>> members = new HashMap<>(0);
 		/** Constants a member is compared with or set to. */
 		final Map<Integer, Set<Long>> constants = new HashMap<>(0);
 		/** Members subtracted from or compared with each other. */
 		final Set<Pair> pairs = new HashSet<>(0);
+		int fresh;                                 // the same, or any call f(constant)
 		int allocated;                             // size asked from operator new
 		Root from;                                 // loaded out of this object ...
 		int fromOffset;                            // ... at this offset
@@ -43,6 +51,9 @@ final class RecordFacts {
 			return accesses.isEmpty() && links.isEmpty() && joined.isEmpty() && !called &&
 				members.isEmpty();
 		}
+	}
+
+	record Store(int offset, Address table, Address at) {
 	}
 
 	record Pair(int a, int b, boolean subtracted) {
@@ -177,9 +188,12 @@ final class RecordFacts {
 				Function f = callee(d);
 				if (f != null) {
 					r.links.add(Key.ret(f.getEntryPoint()));
-					if (d.getNumInputs() > 1 && d.getInput(1).isConstant() && allocates(f)) {
+					if (d.getNumInputs() > 1 && d.getInput(1).isConstant()) {
 						long n = d.getInput(1).getOffset();
-						if (n > 0 && n <= MAX_OFFSET) r.allocated = (int) n;
+						if (n > 0 && n <= MAX_OFFSET) {
+							r.fresh = (int) n;
+							if (allocates(f)) r.allocated = (int) n;
+						}
 					}
 				}
 				return new Ref(r, 0);
@@ -222,7 +236,7 @@ final class RecordFacts {
 
 	private static boolean allocates(Function f) {
 		String n = f.getName();
-		return n.startsWith("operator_new") || n.equals("malloc") || n.equals("_malloc_base");
+		return n.startsWith("operator_new") || n.startsWith("operator.new") || n.equals("malloc") || n.equals("_malloc_base");
 	}
 
 	private void link(Varnode v, Key k) {
@@ -285,10 +299,20 @@ final class RecordFacts {
 				break;
 			case PcodeOp.STORE:
 				access(op.getInput(1), op.getInput(2));
+				table(op);
 				break;
 			case PcodeOp.CALL: {
 				Function f = callee(op);
 				if (f == null) break;
+				if (op.getNumInputs() > 1) {
+					Ref o = resolve(op.getInput(1), 0);
+					Address at = op.getSeqnum().getTarget();
+					if (o.root != null && o.offset == 0 &&
+						(o.root.firstCall == null || at.compareTo(o.root.firstCall) < 0)) {
+						o.root.firstCall = at;
+						o.root.firstCallee = f.getEntryPoint();
+					}
+				}
 				for (int i = 1; i < op.getNumInputs(); i++) {
 					link(op.getInput(i), Key.param(f.getEntryPoint(), i - 1));
 				}
@@ -313,6 +337,35 @@ final class RecordFacts {
 				break;
 			default:
 				break;
+		}
+	}
+
+	/** A constant address stored into an object: maybe its virtual function table. */
+	private void table(PcodeOpAST op) {
+		Address a = op.getInput(2).getSize() == ptrSize ? fixed(op.getInput(2)) : null;
+		if (a == null || !program.getMemory().contains(a)) return;
+		Varnode to = op.getInput(1);
+		Ref r = resolve(to, 0);
+		if (r.root != null) {
+			r.root.stores.add(new Store(r.offset, a, op.getSeqnum().getTarget()));
+			return;
+		}
+		// object + (offset read from a table)
+		for (int i = 0; i < 8 && to.getDef() != null; i++) {
+			PcodeOp d = to.getDef();
+			int c = d.getOpcode();
+			if (c == PcodeOp.CAST || c == PcodeOp.COPY) to = d.getInput(0);
+			else if (c == PcodeOp.INT_ADD || c == PcodeOp.PTRADD) {
+				for (int j = 0; j < 2; j++) {
+					Ref o = resolve(d.getInput(j), 0);
+					if (o.root != null && o.root.from == null) {
+						o.root.loose.add(a);
+						return;
+					}
+				}
+				to = d.getInput(d.getInput(0).isConstant() ? 1 : 0);
+			}
+			else return;
 		}
 	}
 

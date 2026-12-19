@@ -3,7 +3,7 @@ param([string]$Vc = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTool
 $bins = Join-Path $PSScriptRoot 'bins'
 foreach ($arch in 'x64', 'x86') {
     $bat = Join-Path $Vc $(if ($arch -eq 'x64') { 'vcvars64.bat' } else { 'vcvars32.bat' })
-    foreach ($job in 'types.c O2', 'types.c Od', 'classes.cpp O2') {
+    foreach ($job in 'types.c O2', 'types.c Od', 'classes.cpp O2', 'virtual.cpp O2') {
         $file, $opt = $job -split ' '
         $src = Join-Path $PSScriptRoot "src\$file"
         $name = "$($file -replace '\..*')_${arch}_$opt"

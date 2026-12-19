@@ -3,8 +3,9 @@
 Ghidra 12.2 extension. After every other analyzer has finished, it decompiles each function, follows
 values through the p-code within and between functions, and replaces `undefined` types with the
 types it can infer: parameters, returns, local variables, stack frame variables and globals. Pointers
-that are accessed at fixed offsets get a new structure. In Microsoft C++ programs it also recovers classes
-from RTTI and recognizes `std::string` and `std::vector`.
+that are accessed at fixed offsets get a new structure. In C++ programs (Microsoft, GCC, Clang) it also
+recovers classes from RTTI, so `RecoverClassesFromRTTIScript.java` is not needed, and in Microsoft programs it
+recognizes `std::string` and `std::vector`.
 
 ## Install
 
@@ -49,21 +50,33 @@ category `/UndefinedTypeFixer`; rename or edit them like any other.
 
 ## C++ classes
 
-For every class whose virtual function table Ghidra's RTTI analyzer found (Microsoft compilers, x86 and x64):
+For every class with a virtual function table. Microsoft programs (x86, x64) need Ghidra's RTTI analyzer, which
+is on by default. GCC and Clang programs (Itanium C++ ABI) are read directly and need no symbols.
 
 - The class structure is filled in: typed table pointers (also those of further base classes), inherited
-  members, members found from use. The description lists the base classes.
+  members, members found from use. The description lists the base classes. Virtual bases are placed with the
+  help of the table that holds their offsets.
 - `<class>_vftable` structures hold the virtual functions as typed function pointers, so virtual calls
   decompile as `(*this->vftable->vfunc_1)(...)`.
-- Unnamed virtual functions, constructors and destructors move into the class as `__thiscall` methods.
-  Functions that already have a name keep it. Other functions taking the object get a typed parameter, but
-  are not moved: nothing proves that they are methods.
+- Unnamed virtual functions, constructors, destructors (also `scalar_deleting_destructor`,
+  `vector_deleting_destructor`, `deleting_destructor`) and `clone` functions move into the class as
+  `__thiscall` methods. Functions that already have a name keep it. Other functions taking the object get a
+  typed parameter, but are not moved: nothing proves that they are methods.
+- Code that only a table refers to, or that stores one, becomes a function if no analyzer had found it.
+- Function ID often takes a small constructor for the same one of another class. The table it stores tells
+  which class is right, and the name is corrected.
+- Constructors and destructors get a bookmark, and a comment marks places where one was inlined.
 - Local pointers to objects constructed in place get the class type.
 
 `std::string`, `std::wstring` and `std::vector<T>` are recognized, also as members, by how they are used: the
 capacity check against 15 or 7, and the arithmetic between begin, end and capacity.
 
-Ghidra's `RecoverClassesFromRTTIScript.java` can be run first; its structures are kept and used.
+### Compared with RecoverClassesFromRTTIScript
+
+The script's features are covered by this extension's own code, not by running the script: on the test programs
+that made results worse, because it replaces recognized members (`std::string`, `double`) and parameters with
+placeholders. Not covered: printing class definitions and drawing hierarchy graphs, which the script has off by
+default. If you did run the script first, its structures are kept and used.
 
 ## Options
 
@@ -77,8 +90,9 @@ Ghidra's `RecoverClassesFromRTTIScript.java` can be run first; its structures ar
 | Set void returns | on | only if nothing is returned and no caller reads a result |
 | Fix local variables / stack frame variables / global variables | on | |
 | Create structures | on | |
-| Recover classes from RTTI | on | |
-| Recognize std::string and std::vector | on | |
+| Recover classes from RTTI | on | Microsoft, GCC and Clang |
+| Bookmark constructors and destructors | on | and comments where they were inlined |
+| Recognize std::string and std::vector | on | Microsoft only |
 | Replace vague types set by other analyzers with structures | off | also covers `longlong`, `void *` etc. that Decompiler Parameter ID had set |
 | Use integers when nothing is known | off | removes more undefined types, by guessing |
 | Report file | | |
@@ -90,27 +104,41 @@ decompiler showed as undefined before are counted.
 
 | | right type | new structure | pointer, other or vague target | wrong | still undefined |
 |---|---|---|---|---|---|
-| x64 C + static CRT | 38% | 17% | 15% | 6% | 25% |
-| x86 C + static CRT | 31% | 8% | 6% | 7% | 47% |
+| x64 C + static CRT | 40% | 16% | 14% | 5% | 24% |
+| x86 C + static CRT | 34% | 6% | 7% | 7% | 45% |
 | x64 C++ application | 41% | 24% | 23% | 5% | 7% |
 | x64 C, Decompiler Parameter ID off | 49% | 18% | 13% | 11% | 10% |
 | x86 C, Decompiler Parameter ID off | 36% | 8% | 12% | 12% | 32% |
 | x64 C++ classes sample | 43% | 14% | 16% | 6% | 22% |
 | x86 C++ classes sample | 34% | 6% | 9% | 8% | 43% |
 
-The C rows were measured before class recovery was added.
+The rows with Decompiler Parameter ID off were measured before class recovery was added.
 
-Methods (constructors, destructors, virtual functions) assigned to the right class: 70 of 70 in the x64 classes
-sample, 76 of 77 on x86, 59 of 66 in the C++ application, where 3 constructors were taken for destructors.
+Recovered methods (constructors, destructors, virtual functions) against the PDB, or for the GCC programs, which
+were stripped first, against their original symbols:
+
+| | in the right class | constructor and destructor mixed up |
+|---|---|---|
+| classes sample, x64 / x86 | 70 of 70 / 76 of 77 | none |
+| virtual inheritance sample, x64 / x86 | 60 of 60 / 68 of 68 | none |
+| x64 C++ application | 63 of 70 | none |
+| GCC 8.5, Ghidra's `sleigh`, x64 | 661 of 661 | 2 |
+| GCC 8.5, Ghidra's `decompile`, x64 | 3355 of 3361 | 7 |
+
+In the two GCC programs 599 and 3279 functions were found that only a virtual function table led to. Of the
+constructors that the symbols show for classes with a table, 41 of 47 and 163 of 202 were recognized.
 
 "New structure" means the PDB has a structure there too. Where one created structure is used in several
 places, 79% to 97% of the uses are the same real structure (worst: x86 without Parameter ID).
 
 ## Limits
 
-- Classes need RTTI and a virtual function table, and only the Microsoft layout is supported. GCC/Clang
-  programs get plain structures. Classes without virtual functions do too, without names.
-- The std layouts are those of release builds. Member names cannot be recovered.
+- Classes need RTTI and a virtual function table. Others get plain structures without names.
+- GCC support was tested on x86-64 Linux programs only, not on 32-bit, ARM64, MinGW or Clang ones.
+- After functions were found, Ghidra's other analyzers look at them and may refine signatures they had set
+  themselves before.
+- "Preview" of a stripped GCC program shows no classes, because they would have to be created first.
+- The std layouts are those of Microsoft release builds. Member names cannot be recovered.
 - An element type of `std::vector` is a guess from use; `std::vector<void>` means it is unknown.
 - One real structure is often split over several created ones (about two on average), when no call
   connects the functions using them. Base and derived classes, or an object and its first member, can
@@ -123,6 +151,7 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 
 ## Tests
 
-`test/build_bins.ps1` builds the C samples (MSVC). `test/run_test.ps1` runs one binary headless in a
+`test/build_bins.ps1` builds the C and C++ samples (MSVC). `test/run_test.ps1` runs one binary headless in a
 throwaway profile: `-Mode base`, `-Mode truth`, then `-Mode quick`; `python test/score.py <tag>` and
-`test/structs.py <tag>` compare them.
+`test/structs.py <tag>` compare them, `test/methods.py <tag>` scores methods. `test/gcc_methods.py <tag> <elf>` scores a
+stripped GCC program against the unstripped one.
