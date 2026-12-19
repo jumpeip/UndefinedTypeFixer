@@ -8,13 +8,10 @@ from RTTI and recognizes `std::string` and `std::vector`.
 
 ## Install
 
-Build the extension with `GHIDRA_INSTALL_DIR` set to your Ghidra 12.2 folder:
+Download the zip from [Releases](https://github.com/jumpeip/UndefinedTypeFixer/releases), then in Ghidra 12.2:
+File > Install Extensions > `+` > the zip, and restart.
 
-```
-gradle
-```
-
-Then Ghidra > File > Install Extensions > `+` > the zip in `dist/`, and restart.
+To build it yourself, run `gradle` with `GHIDRA_INSTALL_DIR` set to your Ghidra folder. The zip ends up in `dist/`.
 
 ## Use
 
