@@ -1,0 +1,732 @@
+package undeffix;
+
+import java.util.*;
+import java.util.function.BiConsumer;
+
+import ghidra.program.model.address.*;
+import ghidra.program.model.data.*;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.pcode.*;
+import ghidra.program.model.scalar.Scalar;
+
+/**
+ * What one decompiled function says about types. Values that the decompiler left undefined and
+ * that flow into each other form a {@link Group}; each group carries its evidence and the
+ * parameters / returns / globals it is connected to. No decompiler objects are kept (except
+ * symbols when asked to), so facts for a whole program stay small.
+ */
+final class FunctionFacts {
+
+	static final class Group {
+		final int size;
+		final boolean pointer;                     // decompiler already knows it is a pointer
+		int width;                                 // ... to something this wide
+		final List<Evidence> evidence = new ArrayList<>(2);
+		final Set<Key> links = new LinkedHashSet<>();
+		final Set<Group> pointees = new LinkedHashSet<>();   // values accessed through this pointer
+		final Set<Long> offsets = new TreeSet<>(); // constant offsets accessed off this pointer
+
+		Group(int size, boolean pointer) {
+			this.size = size;
+			this.pointer = pointer;
+		}
+
+		/** Accessed like a record: a single pointee type would be wrong. */
+		boolean structLike() {
+			return !offsets.isEmpty();
+		}
+	}
+
+	static final class Param {
+		/** Kind of register the value arrives in: 1 float/vector, -1 general, 0 cannot tell. */
+		int registerClass;
+		String name;
+		int size;
+		DataType type;
+		VariableStorage storage;
+	}
+
+	/** A local variable the decompiler shows as undefined. */
+	static final class Local {
+		String name;
+		DataType type;
+		HighSymbol symbol;                         // only when symbols are kept
+		HighVariable high;                         // likewise
+		Group group;
+		final Set<Group> addressIn = new LinkedHashSet<>(); // pointer values holding its address
+		final Set<Key> addressTo = new LinkedHashSet<>();   // parameters receiving its address
+	}
+
+	final Address entry;
+	final List<Group> groups = new ArrayList<>();
+	final List<Param> params = new ArrayList<>();
+	final List<Local> locals = new ArrayList<>();
+	/** Local pointers of no particular type that nobody has fixed; when symbols are kept. */
+	final List<Local> vague = new ArrayList<>();
+	/** Pointers and the offsets accessed through them. */
+	List<RecordFacts.Root> records = List.of();
+	/** Stack variables of any type; only filled when symbols are kept. */
+	final List<HighSymbol> frame = new ArrayList<>();
+	/** Evidence this function gives about values it shares with others. */
+	final Map<Key, List<Evidence>> shared = new LinkedHashMap<>();
+	/** Functions called directly (thunks resolved). */
+	final Set<Address> callees = new HashSet<>();
+	/** Largest size in which a call result is really used, by callee. */
+	final Map<Address, Integer> usedReturns = new HashMap<>();
+	/** Callees whose result is only passed on as this function's own result. */
+	final Set<Address> forwarded = new HashSet<>();
+	/** Globals without a defined type seen here, with access size. */
+	final Map<Address, Integer> globals = new HashMap<>();
+	String model;
+	boolean varArgs;
+	/** Registers are read that are neither parameters nor set: the prototype is not reliable. */
+	boolean inconsistent;
+	DataType returnType;
+	VariableStorage returnStorage;
+	boolean returnsOnlyConstants;
+	/** Every returned value fits what a 32-bit register write leaves behind. */
+	boolean returns32;
+	/** Some path sets only the low byte of the result register. */
+	boolean returnsLowByte;
+	/** The low byte is always 0 or 1. */
+	boolean returnsOnlyFlags;
+
+	private final Program program;
+	private final DataTypeManager dtm;
+	private final int ptrSize;
+	private HighFunction hf;
+	private Map<HighVariable, HighVariable> parent = new IdentityHashMap<>();
+	private Map<HighVariable, Group> groupOf = new IdentityHashMap<>();
+	private Map<HighVariable, Boolean> addressUse = new IdentityHashMap<>();
+	private Set<HighVariable> seenGlobal = Collections.newSetFromMap(new IdentityHashMap<>());
+
+	static FunctionFacts extract(HighFunction hf, boolean keepSymbols) {
+		FunctionFacts f = new FunctionFacts(hf);
+		f.build(keepSymbols);
+		return f;
+	}
+
+	private FunctionFacts(HighFunction hf) {
+		this.hf = hf;
+		this.entry = hf.getFunction().getEntryPoint();
+		this.program = hf.getFunction().getProgram();
+		this.dtm = program.getDataTypeManager();
+		this.ptrSize = program.getDefaultPointerSize();
+	}
+
+	// ------------------------------------------------------------------ grouping
+	private static boolean open(HighVariable h) {
+		return h != null && !(h instanceof HighConstant) && Types.isOpen(h.getDataType());
+	}
+
+	private HighVariable find(HighVariable h) {
+		HighVariable root = h, p;
+		while ((p = parent.get(root)) != null) root = p;
+		while (h != root) {
+			p = parent.put(h, root);
+			h = p;
+		}
+		return root;
+	}
+
+	private static boolean whole(Varnode v) {
+		HighVariable h = v.getHigh();
+		return h != null && h.getSize() == v.getSize();
+	}
+
+	private static boolean sameKind(HighVariable a, HighVariable b) {
+		return a.getSize() == b.getSize() && Types.isUndefinedPointer(a.getDataType()) == Types
+				.isUndefinedPointer(b.getDataType());
+	}
+
+	private Group group(HighVariable h) {
+		HighVariable r = find(h);
+		Group g = groupOf.get(r);
+		if (g == null) {
+			g = new Group(r.getSize(), Types.isUndefinedPointer(r.getDataType()));
+			if (g.pointer) {
+				g.width = ((Pointer) r.getDataType()).getDataType().getLength();
+			}
+			groupOf.put(r, g);
+			groups.add(g);
+		}
+		return g;
+	}
+
+	private static void forFlow(PcodeOpAST op, BiConsumer<Varnode, Varnode> c) {
+		Varnode out = op.getOutput();
+		switch (op.getOpcode()) {
+			case PcodeOp.COPY:
+			case PcodeOp.CAST:
+			case PcodeOp.INDIRECT:
+				c.accept(op.getInput(0), out);
+				break;
+			case PcodeOp.MULTIEQUAL:
+				for (Varnode in : op.getInputs()) c.accept(in, out);
+				break;
+			case PcodeOp.INT_EQUAL:
+			case PcodeOp.INT_NOTEQUAL:
+				c.accept(op.getInput(0), op.getInput(1));
+				break;
+			default:
+				break;
+		}
+	}
+
+	private void build(boolean keepSymbols) {
+		List<PcodeOpAST> ops = new ArrayList<>();
+		for (Iterator<PcodeOpAST> it = hf.getPcodeOps(); it.hasNext();) ops.add(it.next());
+
+		for (PcodeOpAST op : ops) {
+			forFlow(op, (a, b) -> {
+				if (a == null || b == null || !whole(a) || !whole(b)) return;
+				HighVariable x = a.getHigh(), y = b.getHigh();
+				if (open(x) && open(y) && sameKind(x, y)) {
+					HighVariable rx = find(x), ry = find(y);
+					if (rx != ry) parent.put(rx, ry);
+				}
+			});
+		}
+		for (PcodeOpAST op : ops) visit(op);
+		prototype(ops);
+		symbols(ops, keepSymbols);
+		records = RecordFacts.extract(program, entry, ops,
+			v -> whole(v) && open(v.getHigh()) ? group(v.getHigh()) : null, keepSymbols);
+		// let go of the decompiler's object graph
+		hf = null;
+		parent = null;
+		groupOf = null;
+		seenGlobal = null;
+		addressUse = null;
+	}
+
+	// ------------------------------------------------------------------ evidence
+	private void add(Group g, DataType t, double strength, String why) {
+		t = Types.normalize(t, dtm);
+		if (t == null || t.getLength() != g.size || strength <= 0) return;
+		merge(g.evidence, t, strength, why);
+	}
+
+	private void share(Key k, DataType t, double strength, String why) {
+		t = Types.normalize(t, dtm);
+		if (t == null || Types.isUndefined(t) || strength <= 0) return;
+		merge(shared.computeIfAbsent(k, x -> new ArrayList<>(2)), t, strength, why);
+	}
+
+	/** One entry per type: many uses of one variable all say the same thing. */
+	private static void merge(List<Evidence> l, DataType t, double strength, String why) {
+		for (int i = 0; i < l.size(); i++) {
+			Evidence e = l.get(i);
+			if (e.type().isEquivalent(t)) {
+				if (e.strength() < strength) l.set(i, new Evidence(t, strength, why));
+				return;
+			}
+		}
+		l.add(new Evidence(t, strength, why));
+	}
+
+	private void visit(PcodeOpAST op) {
+		Varnode out = op.getOutput();
+		if (out != null) global(out);
+		for (Varnode in : op.getInputs()) global(in);
+
+		forFlow(op, (a, b) -> {
+			flow(a, b, op);
+			flow(b, a, op);
+		});
+		switch (op.getOpcode()) {
+			case PcodeOp.CBRANCH:
+				Varnode c = op.getInput(1);
+				if (c.getSize() == 1 && whole(c) && open(c.getHigh())) {
+					add(group(c.getHigh()), BooleanDataType.dataType, 0.6, "branch condition");
+				}
+				break;
+			case PcodeOp.CALL:
+				call(op);
+				break;
+			case PcodeOp.CALLIND:
+				Varnode t = op.getInput(0);
+				if (whole(t) && open(t.getHigh())) {
+					add(group(t.getHigh()), Types.pointerTo(DataType.DEFAULT, t.getSize(), dtm),
+						0.9, "called");
+				}
+				break;
+			case PcodeOp.RETURN:
+				if (op.getNumInputs() > 1) value(op.getInput(1), Key.ret(entry), "returned");
+				break;
+			case PcodeOp.LOAD:
+				deref(op.getInput(1), out);
+				break;
+			case PcodeOp.STORE:
+				deref(op.getInput(1), op.getInput(2));
+				break;
+			case PcodeOp.PTRADD:
+			case PcodeOp.PTRSUB:
+			case PcodeOp.INT_ADD:
+				offset(op);
+				break;
+			default:
+				break;                             // the decompiler has used these already
+		}
+	}
+
+	/** {@code to} is open: learn from {@code from}. */
+	private void flow(Varnode from, Varnode to, PcodeOpAST op) {
+		if (from == null || to == null || !whole(to) || !open(to.getHigh())) return;
+		if (from.getSize() != to.getSize()) return;
+		Group g = group(to.getHigh());
+		boolean compare = op.getOpcode() == PcodeOp.INT_EQUAL ||
+			op.getOpcode() == PcodeOp.INT_NOTEQUAL;
+		if (from.isConstant()) {
+			constant(g, from, compare ? "compared with" : "assigned");
+			return;
+		}
+		HighVariable h = from.getHigh();
+		if (h == null || h.getSize() != from.getSize() ||
+			open(h) && find(h) == find(to.getHigh())) return;
+		DataType t = h.getDataType();
+		if (Types.isUndefinedPointer(t)) {
+			add(g, Types.voidPointer(g.size, dtm), 0.5, "pointer flow");
+		}
+		else if (!Types.isUndefined(t)) {
+			Evidence e = typed(h);
+			add(g, e.type(), e.strength() * (compare ? 0.85 : 0.95),
+				compare ? "compared with typed value" : "moved to/from");
+		}
+	}
+
+	private void constant(Group g, Varnode c, String why) {
+		if (g.pointer) return;
+		DataType at = addressType(c);
+		if (at != null) {
+			add(g, at, 0.9 * Types.rank(at), why + " address");
+			return;
+		}
+		if (c.getOffset() == 0) {
+			// NULL, 0 and false look alike; only a size that cannot be a pointer says something
+			if (g.size < ptrSize && (g.size == 2 || g.size == 4)) {
+				add(g, Types.intType(g.size, true, dtm), 0.32, why + " 0");
+			}
+			return;
+		}
+		number(c, (t, w, what) -> add(g, t, w, why + what));
+	}
+
+	private interface NumberSink {
+		void accept(DataType t, double strength, String what);
+	}
+
+	private void number(Varnode c, NumberSink sink) {
+		int size = c.getSize();
+		long v = c.getOffset();
+		if (size == 1) {
+			if (v >= 0x20 && v < 0x7f) sink.accept(CharDataType.dataType, 0.42, " character");
+			else if (v != 1) sink.accept(ByteDataType.dataType, 0.40, " byte");
+			return;
+		}
+		if (size != 2 && size != 4 && size != 8) return;
+		long s = new Scalar(size * 8, v).getSignedValue();
+		// pointer sized -1 is INVALID_HANDLE_VALUE as often as a number
+		double w = size == ptrSize ? (s == -1 ? 0.2 : 0.34) : 0.42;
+		sink.accept(Types.intType(size, size != 2, dtm), w, " number");
+	}
+
+	/** Pointer type if v is the address of known code or data. */
+	private DataType addressType(Varnode v) {
+		if (v.getSize() != ptrSize) return null;
+		long off;
+		if (v.isConstant()) {
+			off = v.getOffset();
+		}
+		else {
+			PcodeOp d = v.getDef();
+			for (int i = 0; i < 8 && d != null &&
+				(d.getOpcode() == PcodeOp.COPY || d.getOpcode() == PcodeOp.CAST); i++) {
+				Varnode in = d.getInput(0);
+				if (in.isConstant()) return addressType(in);
+				d = in.getDef();
+			}
+			if (d == null || d.getOpcode() != PcodeOp.PTRSUB || !d.getInput(0).isConstant() ||
+				d.getInput(0).getOffset() != 0) return null;
+			off = d.getInput(1).getOffset();
+		}
+		if (off == 0) return null;
+		try {
+			Address a = program.getAddressFactory().getDefaultAddressSpace().getAddress(off, true);
+			if (!program.getMemory().contains(a)) return null;
+			return Types.typeOfAddress(program, a, ptrSize);
+		}
+		catch (AddressOutOfBoundsException e) {
+			return null;
+		}
+	}
+
+	/** A value handed to (or received from) something shared between functions. */
+	private void value(Varnode v, Key k, String why) {
+		DataType at = addressType(v);
+		if (at != null) {
+			share(k, at, 0.9 * Types.rank(at), why + " address");
+			return;
+		}
+		if (v.isConstant()) {
+			if (v.getOffset() != 0) number(v, (t, w, what) -> share(k, t, w, why + what));
+			return;
+		}
+		HighVariable h = v.getHigh();
+		if (h == null || h.getSize() != v.getSize()) return;
+		if (open(h)) {
+			group(h).links.add(k);
+			if (Types.isUndefinedPointer(h.getDataType())) {
+				share(k, Types.voidPointer(h.getSize(), dtm), 0.5, why + " pointer");
+			}
+		}
+		else {
+			Evidence e = typed(h);
+			share(k, e.type(), 0.95 * e.strength(), why);
+		}
+	}
+
+	/** The decompiler's type for h, except that an integer used as an address is a pointer. */
+	private Evidence typed(HighVariable h) {
+		DataType t = h.getDataType();
+		if (h.getSize() == ptrSize && Types.strip(t) instanceof AbstractIntegerDataType &&
+			!Types.isNamed(t) && addressUse.computeIfAbsent(h, FunctionFacts::usedAsAddress)) {
+			return new Evidence(Types.voidPointer(ptrSize, dtm), 0.62, "used as address");
+		}
+		return new Evidence(t, Types.rank(t), "");
+	}
+
+	/** *(T *)h or *(T *)(h + small constant). */
+	private static boolean usedAsAddress(HighVariable h) {
+		for (Varnode v : h.getInstances()) {
+			for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+				PcodeOp u = it.next();
+				if (dereferenced(u, v)) return true;
+				if (u.getOpcode() != PcodeOp.INT_ADD) continue;
+				Varnode o = u.getInput(0) == v ? u.getInput(1) : u.getInput(0);
+				if (!o.isConstant()) continue;
+				long c = new Scalar(o.getSize() * 8, o.getOffset()).getSignedValue();
+				if (c > -0x8000 && c < 0x10000 && dereferenced(u.getOutput())) return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean dereferenced(Varnode v) {
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+			if (dereferenced(it.next(), v)) return true;
+		}
+		return false;
+	}
+
+	private static boolean dereferenced(PcodeOp u, Varnode v) {
+		if (u.getOpcode() == PcodeOp.LOAD) return true;
+		if (u.getOpcode() == PcodeOp.STORE) return u.getInput(1) == v;
+		return u.getOpcode() == PcodeOp.CAST && dereferenced(u.getOutput());
+	}
+
+	private static final int FORWARD = -1;
+
+	/**
+	 * How many low bytes of v are really looked at; {@link #FORWARD} if it is only returned again,
+	 * 0 if not at all.
+	 */
+	private static int consumed(Varnode v, int depth) {
+		int max = 0;
+		boolean forward = false;
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext() && max < v.getSize();) {
+			PcodeOp u = it.next();
+			int n = v.getSize();
+			switch (u.getOpcode()) {
+				case PcodeOp.RETURN:
+					n = FORWARD;
+					break;
+				case PcodeOp.SUBPIECE:
+					if (u.getInput(1).getOffset() == 0) n = u.getOutput().getSize();
+					else if (leftover(u.getOutput())) n = 0;
+					break;
+				case PcodeOp.INT_AND:
+					if (u.getInput(1).isConstant()) {
+						long m = u.getInput(1).getOffset();
+						n = (m & 0xff) == 0 && m >> 8 == -1 ? 0 : m >>> 8 == 0 ? 1 : m >>> 16 == 0 ? 2 : m >>> 32 == 0 ? 4 : n;
+					}
+					break;
+				case PcodeOp.COPY:
+				case PcodeOp.CAST:
+				case PcodeOp.MULTIEQUAL:
+				case PcodeOp.INDIRECT:
+					if (depth < 5) n = consumed(u.getOutput(), depth + 1);
+					break;
+				default:
+					break;
+			}
+			if (n == FORWARD) forward = true;
+			else max = Math.max(max, Math.min(n, v.getSize()));
+		}
+		return max == 0 && forward ? FORWARD : max;
+	}
+
+	/** Upper register bytes that are only glued to another low part: nobody asked for them. */
+	private static boolean leftover(Varnode v) {
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+			PcodeOp u = it.next();
+			if (u.getOpcode() == PcodeOp.PIECE && u.getInput(0) == v) continue;
+			if ((u.getOpcode() == PcodeOp.COPY || u.getOpcode() == PcodeOp.CAST) &&
+				leftover(u.getOutput())) continue;
+			return false;
+		}
+		return true;
+	}
+
+	private Function callee(PcodeOp op) {
+		Function f = program.getFunctionManager().getFunctionAt(op.getInput(0).getAddress());
+		if (f != null && f.isThunk()) {
+			Function t = f.getThunkedFunction(true);
+			if (t != null) return t;
+		}
+		return f;
+	}
+
+	private void call(PcodeOpAST op) {
+		Function f = callee(op);
+		if (f == null) return;
+		Address callee = f.getEntryPoint();
+		callees.add(callee);
+		for (int i = 1; i < op.getNumInputs(); i++) {
+			value(op.getInput(i), Key.param(callee, i - 1), "passed");
+		}
+		Varnode out = op.getOutput();
+		if (out != null) {
+			int n = consumed(out, 0);
+			if (n == FORWARD) forwarded.add(callee);
+			else if (n > 0) usedReturns.merge(callee, n, Math::max);
+			value(out, Key.ret(callee), "result used");
+		}
+	}
+
+	private void deref(Varnode ptr, Varnode val) {
+		if (ptr == null || val == null || !whole(ptr) || !open(ptr.getHigh())) return;
+		Group p = group(ptr.getHigh());
+		if (!p.pointer || val.isConstant()) return;
+		if (whole(val) && open(val.getHigh())) p.pointees.add(group(val.getHigh()));
+	}
+
+	private void offset(PcodeOpAST op) {
+		Varnode base = op.getInput(0), idx = op.getInput(1), out = op.getOutput();
+		if (!idx.isConstant() || idx.getOffset() == 0 || !whole(base) || !open(base.getHigh())) {
+			return;
+		}
+		if (out.getHigh() == base.getHigh()) return;      // p = p + 1: walking an array
+		group(base.getHigh()).offsets.add(idx.getOffset());
+	}
+
+	private void global(Varnode v) {
+		if (!v.isAddress() || !(v.getHigh() instanceof HighGlobal h) || !whole(v) ||
+			!seenGlobal.add(h)) return;
+		Address a = v.getAddress();
+		if (program.getListing().getDefinedDataAt(a) instanceof Data d &&
+			!Types.isOpen(d.getDataType())) return;
+		Key k = Key.global(a);
+		globals.merge(a, v.getSize(), Math::max);
+		if (open(h)) {
+			group(h).links.add(k);
+		}
+		else {
+			Evidence e = typed(h);
+			share(k, e.type(), 0.95 * e.strength(), "global use");
+		}
+	}
+
+	// ------------------------------------------------------------------ prototype and symbols
+	private int registerClass(VariableStorage s) {
+		if (s == null || !s.isRegisterStorage()) return 0;
+		Register r = s.getRegister();
+		if (r == null) return 0;
+		if (r.isVectorRegister() || r.getBaseRegister().isVectorRegister()) return 1;
+		// soft-float and x87 conventions pass floats elsewhere; only claim what x86-64/ARM64 fix
+		String proc = program.getLanguage().getProcessor().toString();
+		return ptrSize == 8 && (proc.equals("x86") || proc.equals("AARCH64")) ? -1 : 0;
+	}
+
+	/** float/double for a scalar the calling convention passes in a vector register. */
+	private static DataType floatFor(VariableStorage s, int size) {
+		if (size != 4 && size != 8 || s == null || !s.isRegisterStorage()) return null;
+		Register r = s.getRegister();
+		if (r == null || !r.isVectorRegister() && !r.getBaseRegister().isVectorRegister()) {
+			return null;
+		}
+		return size == 4 ? FloatDataType.dataType : DoubleDataType.dataType;
+	}
+
+	private void prototype(List<PcodeOpAST> ops) {
+		FunctionPrototype proto = hf.getFunctionPrototype();
+		model = proto.getModelName();
+		varArgs = proto.isVarArg();
+		returnType = proto.getReturnType();
+		returnStorage = proto.getReturnStorage();
+		LocalSymbolMap map = hf.getLocalSymbolMap();
+		for (int i = 0; i < map.getNumParams(); i++) {
+			HighSymbol s = map.getParamSymbol(i);
+			Param p = new Param();
+			p.name = s.getName();
+			p.size = s.getSize();
+			p.type = s.getDataType();
+			p.storage = s.getStorage();
+			p.registerClass = registerClass(p.storage);
+			params.add(p);
+			Key k = Key.param(entry, i);
+			HighVariable h = s.getHighVariable();
+			if (!Types.isOpen(p.type)) {
+				Evidence e = h != null && h.getSize() == p.size && !Types.isOpen(h.getDataType())
+						? typed(h) : new Evidence(p.type, Types.rank(p.type), "");
+				share(k, e.type(), 0.97 * e.strength(), "own use");
+				continue;
+			}
+			if (open(h) && h.getSize() == p.size) group(h).links.add(k);
+			if (Types.isUndefinedPointer(p.type)) {
+				share(k, Types.voidPointer(p.size, dtm), 0.5, "dereferenced");
+			}
+			DataType ft = floatFor(p.storage, p.size);
+			if (ft != null) share(k, ft, 0.6, "float register");
+		}
+		if (returnType != null && !(returnType instanceof VoidDataType)) {
+			Key r = Key.ret(entry);
+			if (!Types.isOpen(returnType)) {
+				share(r, returnType, 0.97 * Types.rank(returnType), "own return");
+			}
+			else {
+				DataType ft = floatFor(returnStorage, returnType.getLength());
+				if (ft != null) share(r, ft, 0.6, "float register");
+			}
+		}
+		boolean any = false;
+		returnsOnlyConstants = returnsOnlyFlags = returns32 = true;
+		for (PcodeOpAST op : ops) {
+			if (op.getOpcode() != PcodeOp.RETURN || op.getNumInputs() < 2) continue;
+			any = true;
+			returned(op.getInput(1), 0);
+		}
+		if (!any) returnsOnlyConstants = returnsOnlyFlags = returns32 = false;
+	}
+
+	/** Looks at every value that can be returned, to tell how wide the result really is. */
+	private void returned(Varnode v, int depth) {
+		if (v.isConstant()) {
+			long c = v.getOffset();
+			returns32 &= c >>> 32 == 0;
+			returnsOnlyFlags &= (c & 0xff) <= 1;
+			return;
+		}
+		PcodeOp d = v.getDef();
+		int op = d == null || depth > 6 ? -1 : d.getOpcode();
+		switch (op) {
+			case PcodeOp.COPY:
+			case PcodeOp.CAST:
+				returned(d.getInput(0), depth + 1);
+				return;
+			case PcodeOp.MULTIEQUAL:
+				for (Varnode in : d.getInputs()) returned(in, depth + 1);
+				return;
+			case PcodeOp.INT_ZEXT:
+				returnsOnlyConstants = false;
+				returns32 &= d.getInput(0).getSize() <= 4;
+				low(d.getInput(0), depth);
+				return;
+			case PcodeOp.PIECE:                    // CONCAT71(whatever was there, result)
+				returnsOnlyConstants = false;
+				if (d.getInput(1).getSize() == 1) returnsLowByte = true;
+				else returns32 = false;
+				low(d.getInput(1), depth);
+				return;
+			case PcodeOp.INT_AND:                  // x & 0xffffffffffffff00: false
+				returnsOnlyConstants = false;
+				Varnode m = d.getInput(1);
+				long all = v.getSize() >= 8 ? -1L : (1L << v.getSize() * 8) - 1;
+				if (m.isConstant() && m.getOffset() == (all & ~0xffL)) {
+					returnsLowByte = true;
+					return;
+				}
+				break;
+			default:
+				break;
+		}
+		returnsOnlyConstants = false;
+		returns32 &= v.getSize() <= 4;
+		DataType t = v.getHigh() == null ? null : v.getHigh().getDataType();
+		returnsOnlyFlags &= v.getSize() == 1 && t instanceof BooleanDataType;
+	}
+
+	/** The meaningful low part of a returned register; only used if its size turns out right. */
+	private void low(Varnode v, int depth) {
+		if (v.isConstant()) {
+			returnsOnlyFlags &= (v.getOffset() & 0xff) <= 1;
+			return;
+		}
+		value(v, Key.ret(entry), "returned");
+		returned(v, depth + 1);
+	}
+
+	private void symbols(List<PcodeOpAST> ops, boolean keep) {
+		Map<Long, Local> stack = new HashMap<>();
+		for (Iterator<HighSymbol> it = hf.getLocalSymbolMap().getSymbols(); it.hasNext();) {
+			HighSymbol s = it.next();
+			VariableStorage st = s.getStorage();
+			if (s.isParameter() || s.isGlobal()) continue;
+			if (s.getName().startsWith("in_") && s.getHighVariable() != null &&
+				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET")) {
+				inconsistent = true;
+			}
+			if (keep && st.isStackStorage()) frame.add(s);
+			if (!Types.isOpen(s.getDataType())) {
+				if (keep && !s.isTypeLocked() && Types.isVague(s.getDataType(), ptrSize)) {
+					Local v = new Local();
+					v.name = s.getName();
+					v.type = s.getDataType();
+					v.symbol = s;
+					v.high = s.getHighVariable();
+					vague.add(v);
+				}
+				continue;
+			}
+			Local l = new Local();
+			l.name = s.getName();
+			l.type = s.getDataType();
+			HighVariable h = s.getHighVariable();
+			if (keep) {
+				l.symbol = s;
+				l.high = h;
+			}
+			if (open(h) && h.getSize() == s.getSize()) l.group = group(h);
+			locals.add(l);
+			if (st.isStackStorage()) stack.put((long) st.getStackOffset(), l);
+		}
+		if (stack.isEmpty()) return;
+		for (PcodeOpAST op : ops) {                // &local is PTRSUB(stack pointer, offset)
+			if (op.getOpcode() != PcodeOp.PTRSUB || !op.getInput(1).isConstant()) continue;
+			Varnode sp = op.getInput(0);
+			if (!sp.isRegister() || !sp.isInput()) continue;
+			long off = new Scalar(sp.getSize() * 8, op.getInput(1).getOffset()).getSignedValue();
+			Local l = stack.get(off);
+			if (l != null) address(l, op.getOutput(), 0);
+		}
+	}
+
+	private void address(Local l, Varnode ptr, int depth) {
+		if (ptr == null || depth > 3) return;
+		if (whole(ptr) && open(ptr.getHigh())) l.addressIn.add(group(ptr.getHigh()));
+		for (Iterator<PcodeOp> it = ptr.getDescendants(); it.hasNext();) {
+			PcodeOp u = it.next();
+			if (u.getOpcode() == PcodeOp.COPY || u.getOpcode() == PcodeOp.CAST) {
+				address(l, u.getOutput(), depth + 1);
+			}
+			else if (u.getOpcode() == PcodeOp.CALL) {
+				Function f = callee(u);
+				if (f == null) continue;
+				for (int i = 1; i < u.getNumInputs(); i++) {
+					if (u.getInput(i) == ptr) l.addressTo.add(Key.param(f.getEntryPoint(), i - 1));
+				}
+			}
+		}
+	}
+}

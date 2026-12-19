@@ -1,0 +1,7 @@
+build/
+dist/
+lib/*.jar
+.gradle/
+bin/
+test/work*/
+test/bins/

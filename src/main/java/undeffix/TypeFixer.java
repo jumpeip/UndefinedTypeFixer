@@ -1,0 +1,1013 @@
+package undeffix;
+
+import java.io.PrintWriter;
+import java.util.*;
+
+import ghidra.app.decompiler.*;
+import ghidra.app.decompiler.parallel.DecompilerCallback;
+import ghidra.app.decompiler.parallel.ParallelDecompiler;
+import ghidra.program.model.address.*;
+import ghidra.program.model.data.*;
+import ghidra.program.model.lang.CompilerSpec;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.listing.Function.FunctionUpdateType;
+import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.*;
+import ghidra.program.model.symbol.*;
+import ghidra.util.Msg;
+import ghidra.util.exception.*;
+import ghidra.util.task.TaskMonitor;
+
+/**
+ * Decompiles the program, works out types for everything left undefined and writes them back.
+ * Signatures and globals are committed in rounds, because every committed type lets the
+ * decompiler work out more on its own; local variables follow once the signatures are stable.
+ */
+public final class TypeFixer {
+
+	public static final class Settings {
+		public double minStrength = 0.30;
+		public int maxRounds = 3;
+		public int timeoutSecs = 60;
+		public boolean signatures = true;
+		public boolean userSignatures = true;
+		public boolean voidReturns = true;
+		public boolean locals = true;
+		public boolean stackFrame = true;
+		public boolean globals = true;
+		public boolean structures = true;
+		/** Also replace plain integers and vague pointers that other analyzers had set. */
+		public boolean retypeAnalysis = false;
+		/** Classes, their virtual function tables and methods, from RTTI. */
+		public boolean classes = true;
+		/** std::string and std::vector, from the way their members are used. */
+		public boolean stdTypes = true;
+		public boolean integerFallback = false;
+		public boolean dryRun = false;
+	}
+
+	public static final class Stats {
+		public int functions, failed, inconsistent, rounds;
+		public int params, returns, voids, locals, stack, globals, fallback;
+		public int structures, structureUses, classes, methods, stdTypes;
+		public int openParams, openReturns, openLocals, openGlobals;
+
+		public int fixed() {
+			return params + returns + voids + locals + stack + globals;
+		}
+
+		@Override
+		public String toString() {
+			return String.format(
+				"%d functions, %d round(s); fixed %d parameters, %d returns (+%d void), " +
+					"%d local variables, %d stack frame variables, %d globals%s; created %d " +
+					"structures, %d classes with %d methods and %d std types, used by %d " +
+					"parameters, returns and globals; still undefined: " +
+					"%d parameters, %d returns, %d local variables, %d globals%s%s",
+				functions, rounds, params, returns, voids, locals, stack, globals,
+				fallback > 0 ? " (" + fallback + " by size only)" : "", structures,
+				classes, methods, stdTypes, structureUses, openParams, openReturns,
+				openLocals, openGlobals, failed > 0 ? "; " + failed + " did not decompile" : "",
+				inconsistent > 0 ? "; " + inconsistent + " skipped (unreliable parameters)" : "");
+		}
+	}
+
+	public final Stats stats = new Stats();
+
+	private final Program program;
+	private final DataTypeManager dtm;
+	private final Settings cfg;
+	private final TaskMonitor monitor;
+	private final PrintWriter report;
+	private final Map<Address, FunctionFacts> facts = new TreeMap<>();
+	/** Keys already counted, so later rounds that refine a type do not count twice. */
+	private final Set<Key> counted = new HashSet<>();
+	private final Set<Key> fellBack = new HashSet<>();
+
+	public TypeFixer(Program program, Settings cfg, TaskMonitor monitor, PrintWriter report) {
+		this.program = program;
+		this.dtm = program.getDataTypeManager();
+		this.cfg = cfg;
+		this.monitor = monitor;
+		this.report = report;
+	}
+
+	// ------------------------------------------------------------------ driver
+	public void run(AddressSetView set) throws CancelledException {
+		List<Function> scope = new ArrayList<>();
+		for (Function f : program.getFunctionManager().getFunctions(set, true)) {
+			if (eligible(f)) scope.add(f);
+		}
+		if (scope.isEmpty()) return;
+		stats.functions = scope.size();
+		refresh(scope);
+		for (FunctionFacts f : facts.values()) {
+			if (f.inconsistent) stats.inconsistent++;
+		}
+		stats.failed = scope.size() - facts.size();
+
+		TypeSolver solver = null;
+		Set<Address> dirty = Set.of();
+		int rounds = cfg.dryRun ? 1 : Math.max(1, cfg.maxRounds);
+		for (int r = 1; r <= rounds; r++) {
+			monitor.checkCancelled();
+			if (r > 1) refresh(functions(dirty));
+			phase("round " + r + " decompile");
+			monitor.setMessage("Undefined types: solving (round " + r + ")");
+			solver = solved();
+			stats.rounds = r;
+			Set<Address> changed = commit(solver, false);
+			dirty = affected(changed);
+			phase("round " + r + " solve and commit, " + changed.size() + " changed");
+			if (changed.isEmpty()) break;
+		}
+		if (cfg.structures) {
+			if (!dirty.isEmpty() && !cfg.dryRun) {
+				refresh(functions(dirty));
+				solver = solved();
+			}
+			Set<Address> changed = structures(solver);
+			dirty = affected(changed);
+			phase("structures, " + changed.size() + " changed");
+			if (cfg.classes && !cfg.dryRun) {
+				changed.addAll(methods());
+				dirty = affected(changed);
+				phase("classes, " + stats.methods + " methods");
+			}
+			if (!changed.isEmpty() && !cfg.dryRun) {
+				// known fields type the values read from them
+				refresh(functions(dirty));
+				solver = solved();
+				changed = commit(solver, false);
+				dirty = affected(changed);
+				phase("after structures, " + changed.size() + " changed");
+			}
+			if (!cfg.dryRun) fillTables();
+		}
+		if (cfg.integerFallback) {
+			if (!dirty.isEmpty() && !cfg.dryRun) {
+				refresh(functions(dirty));
+				solver = solved();
+			}
+			Set<Address> changed = commit(solver, true);
+			Set<Address> d = new TreeSet<>(dirty);
+			d.addAll(affected(changed));
+			dirty = d;
+		}
+		if (cfg.locals || cfg.stackFrame) fixLocals(dirty);
+		phase("locals");
+		countOpen(solver);
+	}
+
+	// ------------------------------------------------------------------ structures
+	/** Types for values used as records; preferred over anything vague. */
+	private Map<Key, DataType> records = Map.of();
+
+	private Classes classes;
+	private Records recovered;
+
+	private Set<Address> structures(TypeSolver solver) throws CancelledException {
+		monitor.setMessage("Undefined types: structures");
+		classes = new Classes(program, cfg.classes);
+		StdTypes std = new StdTypes(program, cfg.stdTypes, cfg.dryRun);
+		Records rec = new Records(program, facts.values(), classes, std, cfg.dryRun, (g, size) -> {
+			TypeSolver.Result r = solver.get(g, cfg.minStrength);
+			return r == null || r.type().getLength() != size ? null
+					: new Evidence(r.type(), r.strength(), r.why());
+		});
+		recovered = rec;
+		records = rec.build(k -> wantsRecord(k, solver));
+		Set<Address> changed = commit(solver, false);
+		stats.structures = rec.created.size();
+		stats.classes = rec.filledClasses;
+		stats.stdTypes = std.created();
+		if (report != null) {
+			List<Structure> list = new ArrayList<>(rec.classStructures());
+			list.addAll(rec.created);
+			for (Structure s : list) {
+				StringBuilder sb = new StringBuilder();
+				for (DataTypeComponent c : s.getDefinedComponents()) {
+					sb.append(String.format(" +0x%x %s;", c.getOffset(), c.getDataType().getName()));
+				}
+				report.println("STRUCT\t" + s.getName() + "\t" + s.getLength() + " bytes\t" + sb);
+			}
+		}
+		return changed;
+	}
+
+	// ------------------------------------------------------------------ methods
+	/** Virtual functions, constructors and destructors become methods of their class. */
+	private Set<Address> methods() throws CancelledException {
+		Set<Address> changed = new TreeSet<>();
+		for (FunctionFacts ff : facts.values()) {
+			monitor.checkCancelled();
+			Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+			if (f == null) continue;
+			RecordFacts.Root self = null;
+			Key first = Key.param(ff.entry, 0);
+			for (RecordFacts.Root r : ff.records) {
+				if (r.links.contains(first)) self = r;
+			}
+			Classes.Info stored = self == null ? null : Records.classOf(self, classes);
+			Classes.Info owner = classes.ownerOf(f);
+			boolean frees = calls(ff, "operator_delete") || calls(ff, "free");
+			String name;
+			if (owner != null) {
+				// with inlined base destructors only the last, outermost table may be left
+				boolean destroys = stored != null && owner.derivesFrom(stored);
+				name = !destroys ? "vfunc_" + classes.slotOf(f)
+						: frees || ff.params.size() > 1 ? "scalar_deleting_destructor"
+								: "~" + owner.namespace.getName();
+			}
+			else if (stored != null && !classes.isVirtual(f)) {
+				owner = stored;
+				String c = owner.namespace.getName();
+				// Microsoft constructors always return the object, destructors never do
+				name = self.links.contains(Key.ret(ff.entry)) && !frees ? c : "~" + c;
+			}
+			else {
+				continue;
+			}
+			try {
+				if (makeMethod(f, owner, name)) {
+					stats.methods++;
+					changed.add(ff.entry);
+					note("METHOD", f, "", null, null, owner.name);
+				}
+			}
+			catch (InvalidInputException | DuplicateNameException | CircularDependencyException |
+					IllegalArgumentException e) {
+				note("FAILED", f, "method of " + owner.name, null, null, e.getMessage());
+			}
+		}
+		return changed;
+	}
+
+	private boolean calls(FunctionFacts ff, String name) {
+		for (Address a : ff.callees) {
+			Function c = program.getFunctionManager().getFunctionAt(a);
+			if (c != null && (c.getName().startsWith(name) || c.getName().equals("_" + name))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean makeMethod(Function f, Classes.Info owner, String name)
+			throws InvalidInputException, DuplicateNameException, CircularDependencyException {
+		boolean changed = false;
+		if (f.getSymbol().getSource() == SourceType.DEFAULT) {
+			f.setName(name, SourceType.ANALYSIS);
+			f.setParentNamespace(owner.namespace);
+			changed = true;
+		}
+		if (!f.getParentNamespace().equals(owner.namespace)) return changed;
+		SourceType src = f.getSignatureSource();
+		String conv = CompilerSpec.CALLING_CONVENTION_thiscall;
+		if (src != SourceType.ANALYSIS || conv.equals(f.getCallingConventionName()) ||
+			program.getCompilerSpec().getCallingConvention(conv) == null) return changed;
+		Parameter[] old = f.getParameters();
+		if (old.length == 0 || old[0].isAutoParameter() ||
+			!old[0].isRegisterVariable() || f.hasVarArgs()) return changed;
+		List<Variable> all = new ArrayList<>(), rest = new ArrayList<>();
+		for (Parameter p : old) all.add(new ParameterImpl(p, program));
+		int ptr = program.getDefaultPointerSize();
+		if (Types.isVague(old[0].getDataType(), ptr)) {
+			all.set(0, new ParameterImpl(old[0].getName(), Types.pointerTo(
+				classes.structure(owner, false), ptr, dtm), old[0].getVariableStorage(), program));
+			changed = true;
+		}
+		rest.addAll(all.subList(1, all.size()));
+		String before = f.getCallingConventionName();
+		boolean custom = f.hasCustomVariableStorage();
+		VariableStorage oldReturn = f.getReturn().getVariableStorage();
+		DataType returned = f.getReturnType();
+		ReturnParameterImpl ret = new ReturnParameterImpl(returned, program);
+		f.updateFunction(conv, ret, rest, FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, src);
+		Parameter[] now = f.getParameters();
+		boolean same = now.length == old.length &&
+			f.getReturn().getVariableStorage().compareTo(oldReturn) == 0;
+		for (int i = 0; same && i < now.length; i++) {
+			// compareTo looks at the registers only, equals also at the automatic "this" flag
+			same = now[i].getVariableStorage().compareTo(all.get(i).getVariableStorage()) == 0;
+		}
+		if (!same) {
+			note("KEPT", f, "convention", null, null, Arrays.toString(now) + " was " + all);
+			// not how this function takes its arguments
+			if (custom) {
+				ret = new ReturnParameterImpl(returned, oldReturn, program);
+			}
+			f.updateFunction(before, ret, all, custom ? FunctionUpdateType.CUSTOM_STORAGE
+					: FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, src);
+			return changed;
+		}
+		return true;
+	}
+
+	/** Give the slots of virtual function tables the signatures of their functions. */
+	private void fillTables() {
+		CategoryPath cat = new CategoryPath(Records.CATEGORY, "vftables");
+		recovered.tableTypes.forEach((t, s) -> {
+			Set<String> names = new HashSet<>();
+			for (int i = 0; i < t.functions.size(); i++) {
+				DataTypeComponent c = s.getComponentAt(i * program.getDefaultPointerSize());
+				if (c == null || !Types.isGenericPointer(c.getDataType())) continue;
+				Function f = t.functions.get(i);
+				if (f.getName().contains("purecall")) f = implementation(t, i);
+				if (f == null || f.getSignatureSource() == SourceType.DEFAULT) continue;
+				String name = f.getSymbol().getSource() == SourceType.DEFAULT ? "vfunc_" + i
+						: f.getName();
+				if (!names.add(name)) name += "_" + i;
+				try {
+					FunctionDefinitionDataType d = new FunctionDefinitionDataType(f, false);
+					d.setCategoryPath(cat);
+					d.setName(s.getName() + "_" + i);
+					ParameterDefinition[] args = d.getArguments();
+					if (t.offset == 0 && args.length > 0 && Types.isPointer(args[0].getDataType())) {
+						args[0].setDataType(Types.pointerTo(classes.structure(t.owner, false),
+							program.getDefaultPointerSize(), dtm));
+						d.setArguments(args);
+					}
+					DataType dt = dtm.addDataType(d, DataTypeConflictHandler.REPLACE_HANDLER);
+					s.replaceAtOffset(c.getOffset(),
+						Types.pointerTo(dt, program.getDefaultPointerSize(), dtm), c.getLength(), name,
+						null);
+				}
+				catch (ghidra.util.InvalidNameException | IllegalArgumentException e) {
+					// the slot stays void *
+				}
+			}
+		});
+	}
+
+	/** Some derived class's version of a pure virtual function. */
+	private Function implementation(Classes.Table t, int slot) {
+		for (Classes.Info i : classes.all) {
+			Classes.Table d = i.primary();
+			if (t.offset != 0 || d == null || i == t.owner || !i.derivesFrom(t.owner)) continue;
+			if (slot < d.functions.size() && !d.functions.get(slot).getName().contains("purecall")) {
+				return d.functions.get(slot);
+			}
+		}
+		return null;
+	}
+
+	/** Class of the object a local pointer holds: one that gets the class's table stored into it. */
+	private Classes.Info localClass(FunctionFacts ff, HighVariable h) {
+		if (h == null || classes == null) return null;
+		Set<Classes.Info> found = new LinkedHashSet<>();
+		for (RecordFacts.Root r : ff.records) {
+			if (r.highs == null || !r.highs.contains(h)) continue;
+			if (r.known != null) return null;
+			Classes.Info c = Records.classOf(r, classes);
+			if (c != null) found.add(c);
+		}
+		return found.size() == 1 ? found.iterator().next() : null;
+	}
+
+	private void localObjects(Function f, FunctionFacts ff, Set<HighSymbol> done) {
+		for (List<FunctionFacts.Local> list : List.of(ff.locals, ff.vague)) {
+			for (Iterator<FunctionFacts.Local> it = list.iterator(); it.hasNext();) {
+				FunctionFacts.Local l = it.next();
+				Classes.Info c = localClass(ff, l.high);
+				if (c == null || l.type.getLength() != program.getDefaultPointerSize() ||
+					l.name.startsWith("in_") || l.name.startsWith("extraout_")) continue;
+				DataType t = Types.pointerTo(classes.structure(c, cfg.dryRun), l.type.getLength(), dtm);
+				if (update(f, l.symbol, l.name, l.type, new Choice(t, "holds an object", false))) {
+					stats.locals++;
+					done.add(l.symbol);
+					it.remove();
+				}
+			}
+		}
+	}
+
+	private boolean wantsRecord(Key k, TypeSolver solver) {
+		TypeSolver.Result r = solver.get(k, cfg.minStrength);
+		int ptr = program.getDefaultPointerSize();
+		if (r != null && !Types.isVague(r.type(), ptr)) return false;
+		if (k.kind() == Key.Kind.GLOBAL) {
+			if (!cfg.globals || solver.mixedAccess(k.addr())) return false;
+			Data d = program.getListing().getDefinedDataAt(k.addr());
+			return d == null || replaceable(k, d.getDataType(), SourceType.DEFAULT);
+		}
+		Function f = program.getFunctionManager().getFunctionAt(k.addr());
+		FunctionFacts ff = facts.get(k.addr());
+		if (!cfg.signatures || f == null || ff == null || ff.inconsistent) return false;
+		SourceType src = f.getSignatureSource();
+		if (src == SourceType.USER_DEFINED && !cfg.userSignatures) return false;
+		boolean param = k.kind() == Key.Kind.PARAM;
+		if (src == SourceType.DEFAULT) {
+			if (param && k.slot() >= ff.params.size()) return false;
+			DataType t = param ? ff.params.get(k.slot()).type : ff.returnType;
+			return t != null && t.getLength() == ptr && Types.isVague(t, ptr);
+		}
+		Parameter p = param ? f.getParameter(k.slot()) : f.getReturn();
+		return p != null && !p.isAutoParameter() && replaceable(k, p.getDataType(), src) &&
+			(param || ff.returnType != null && ff.returnType.getLength() == ptr);
+	}
+
+	/** Undefined, or a vague type that did not come from the user. */
+	private boolean replaceable(Key k, DataType old, SourceType src) {
+		if (Types.isOpen(old)) return true;
+		if (!Types.isVague(old, program.getDefaultPointerSize())) return false;
+		if (counted.contains(k)) return true;
+		// a class known from RTTI or a std type is better than another analyzer's "longlong"
+		return (cfg.retypeAnalysis || recovered != null && recovered.isCertain(k)) &&
+			src == SourceType.ANALYSIS;
+	}
+
+	/** A signature slot that may be written: open, or about to become a record. */
+	private boolean writable(Key k, DataType old, SourceType src) {
+		return Types.isOpen(old) || records.containsKey(k) && replaceable(k, old, src);
+	}
+
+	private Choice choose(Key k, TypeSolver solver, DataType shown, int size, boolean fallback) {
+		TypeSolver.Result r = solver.get(k, cfg.minStrength);
+		DataType rec = records.get(k);
+		if (rec != null && rec.getLength() == size &&
+			(r == null || Types.isVague(r.type(), size))) {
+			return new Choice(rec, "used as record", false);
+		}
+		return choose(r, shown, size, solver.conflict(k) != null, fallback);
+	}
+
+	private long last = System.currentTimeMillis();
+
+	private void phase(String what) {
+		long now = System.currentTimeMillis();
+		if (report != null) report.println("# " + what + ": " + (now - last) + " ms");
+		last = now;
+	}
+
+	private TypeSolver solved() {
+		TypeSolver s = new TypeSolver(program, facts);
+		s.solve();
+		return s;
+	}
+
+	private Set<Address> commit(TypeSolver solver, boolean fallback) throws CancelledException {
+		Set<Address> changed = new TreeSet<>();
+		if (cfg.signatures) {
+			for (FunctionFacts ff : facts.values()) {
+				monitor.checkCancelled();
+				if (commitSignature(ff, solver, fallback)) changed.add(ff.entry);
+			}
+		}
+		if (cfg.globals) commitGlobals(solver, fallback, changed);
+		return changed;
+	}
+
+	/** Changed functions and everyone calling them: their decompilation can now be better. */
+	private Set<Address> affected(Set<Address> changed) {
+		Set<Address> out = new TreeSet<>(changed);
+		if (changed.isEmpty()) return out;
+		for (FunctionFacts f : facts.values()) {
+			if (!Collections.disjoint(f.callees, changed)) out.add(f.entry);
+		}
+		return out;
+	}
+
+	private boolean eligible(Function f) {
+		if (f == null || f.isThunk() || f.isExternal()) return false;
+		MemoryBlock b = program.getMemory().getBlock(f.getEntryPoint());
+		return b != null && !b.isExternalBlock() &&
+			!MemoryBlock.EXTERNAL_BLOCK_NAME.equals(b.getName()) && !".plt".equals(b.getName()) &&
+			!"__stub_helper".equals(b.getName());
+	}
+
+	private List<Function> functions(Collection<Address> entries) {
+		List<Function> out = new ArrayList<>(entries.size());
+		for (Address a : entries) {
+			Function f = program.getFunctionManager().getFunctionAt(a);
+			if (eligible(f)) out.add(f);
+		}
+		return out;
+	}
+
+	// ------------------------------------------------------------------ decompiling
+	private void refresh(List<Function> list) throws CancelledException {
+		// A single huge function can take longer than all others together: once is enough
+		list.removeIf(f -> slow.contains(f.getEntryPoint()));
+		for (Function f : list) facts.remove(f.getEntryPoint());
+		for (FunctionFacts f : decompile(list, false)) facts.put(f.entry, f);
+	}
+
+	/** A fresh decompiler per pass: a running one caches prototypes we have since changed. */
+	private List<FunctionFacts> decompile(List<Function> list, boolean keepSymbols)
+			throws CancelledException {
+		Callback cb = new Callback(keepSymbols);
+		cb.setTimeout(cfg.timeoutSecs);
+		List<FunctionFacts> out = new ArrayList<>(list.size());
+		try {
+			for (FunctionFacts f : ParallelDecompiler.decompileFunctions(cb, list, monitor)) {
+				if (f != null) out.add(f);
+			}
+		}
+		catch (CancelledException e) {
+			throw e;
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new CancelledException("interrupted");
+		}
+		catch (Exception e) {
+			monitor.checkCancelled();
+			throw new RuntimeException("Decompiling failed: " + e.getMessage(), e);
+		}
+		finally {
+			cb.dispose();
+		}
+		monitor.checkCancelled();
+		return out;
+	}
+
+	private static final long SLOW_MS = 2000;
+	private final Set<Address> slow = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+	private final class Callback extends DecompilerCallback<FunctionFacts> {
+		private final boolean keepSymbols;
+
+		Callback(boolean keepSymbols) {
+			super(program, d -> {
+				DecompileOptions o = new DecompileOptions();
+				o.grabFromProgram(program);
+				d.setOptions(o);
+				d.toggleCCode(false);
+				d.toggleSyntaxTree(true);
+				d.setSimplificationStyle("decompile");
+			});
+			this.keepSymbols = keepSymbols;
+		}
+
+		@Override
+		public FunctionFacts process(Function f, TaskMonitor m) throws Exception {
+			long t = System.currentTimeMillis();
+			FunctionFacts r = super.process(f, m);
+			if (System.currentTimeMillis() - t > SLOW_MS) slow.add(f.getEntryPoint());
+			return r;
+		}
+
+		@Override
+		public FunctionFacts process(DecompileResults res, TaskMonitor m) {
+			HighFunction hf = res == null ? null : res.getHighFunction();
+			if (hf == null || !res.decompileCompleted()) return null;
+			try {
+				return FunctionFacts.extract(hf, keepSymbols);
+			}
+			catch (RuntimeException e) {
+				Msg.warn(TypeFixer.this, "Undefined types: cannot use decompilation of " +
+					hf.getFunction().getName() + " at " + hf.getFunction().getEntryPoint(), e);
+				return null;
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------ signatures
+	private record Choice(DataType type, String why, boolean bySize) {
+	}
+
+	private Choice choose(TypeSolver.Result r, DataType shown, int size, boolean conflict,
+			boolean fallback) {
+		// "undefined4 *" at least tells the access width: void * would not be an improvement
+		boolean vague = r != null && Types.isUndefinedPointer(shown) &&
+			Types.isGenericPointer(r.type()) && !Types.isNamed(r.type());
+		if (r != null && !vague) {
+			return new Choice(Types.storable(r.type(), dtm), String.format("%.2f %s", r.strength(), r.why()), false);
+		}
+		if (shown != null && !Types.isOpen(shown) && shown.getLength() == size) {
+			return new Choice(Types.storable(shown, dtm), "decompiler", false);
+		}
+		if (fallback && !conflict && !Types.isUndefinedPointer(shown) &&
+			(size == 1 || size == 2 || size == 4 || size == 8)) {
+			return new Choice(Types.intType(size, false, dtm), "size only", true);
+		}
+		return null;
+	}
+
+	private boolean commitSignature(FunctionFacts ff, TypeSolver solver, boolean fallback) {
+		Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+		if (f == null || ff.inconsistent) return false;
+		SourceType src = f.getSignatureSource();
+		if (src == SourceType.USER_DEFINED && !cfg.userSignatures) return false;
+		try {
+			return src == SourceType.DEFAULT ? newSignature(f, ff, solver, fallback)
+					: fillSignature(f, ff, solver, fallback);
+		}
+		catch (InvalidInputException | DuplicateNameException | IllegalArgumentException e) {
+			note("FAILED", f, "signature", null, null, e.getMessage());
+			return false;
+		}
+	}
+
+	private Choice chooseReturn(Function f, FunctionFacts ff, TypeSolver solver,
+			boolean fallback) {
+		if (ff.returnType == null) return null;
+		int used = solver.usedReturnSize(ff.entry);
+		if (ff.returnType instanceof VoidDataType && (used == 0 || ff.callees.isEmpty())) {
+			if (used != 0) return null;
+			return cfg.voidReturns && callersKnown(f)
+					? new Choice(VoidDataType.dataType, "no value set, none used", false)
+					: null;
+		}
+		Key k = Key.ret(ff.entry);
+		Choice c = choose(k, solver, ff.returnType, solver.returnSize(ff), fallback);
+		// Nobody reads it: a full register of "number" is as likely a narrower value or garbage
+		if (c != null && used == 0 && c.type.getLength() == 8 && !c.bySize &&
+			Types.strip(c.type) instanceof AbstractIntegerDataType && !Types.isNamed(c.type)) {
+			return null;
+		}
+		return c;
+	}
+
+	/** Function without any signature: commit the decompiler's prototype with better types. */
+	private boolean newSignature(Function f, FunctionFacts ff, TypeSolver solver,
+			boolean fallback) throws InvalidInputException, DuplicateNameException {
+		List<Choice> types = new ArrayList<>();
+		boolean any = false;
+		for (int i = 0; i < ff.params.size(); i++) {
+			FunctionFacts.Param p = ff.params.get(i);
+			if (p.storage == null || p.storage.isBadStorage() || p.storage.isUnassignedStorage()) {
+				return false;
+			}
+			Key k = Key.param(ff.entry, i);
+			Choice c = choose(k, solver, p.type, p.size, fallback);
+			types.add(c);
+			any |= c != null;
+		}
+		Choice ret = chooseReturn(f, ff, solver, fallback);
+		if (!any && ret == null) return false;
+
+		List<Parameter> list = new ArrayList<>();
+		for (int i = 0; i < types.size(); i++) {
+			FunctionFacts.Param p = ff.params.get(i);
+			Choice c = types.get(i);
+			DataType dt = c != null ? c.type : p.type;
+			list.add(new ParameterImpl(p.name, dt, p.storage, program));
+			if (c != null) fixed(Key.param(ff.entry, i), f, p.name, p.type, c);
+		}
+		if (ret != null) fixed(Key.ret(ff.entry), f, "return", f.getReturnType(), ret);
+		if (cfg.dryRun) return true;
+
+		ReturnParameterImpl rp = null;
+		boolean checkReturn = false;
+		if (ret != null) {
+			boolean isVoid = ret.type instanceof VoidDataType;
+			checkReturn = !isVoid && ret.type.getLength() == ff.returnType.getLength() &&
+				ff.returnStorage != null && ff.returnStorage.isValid();
+			rp = checkReturn ? new ReturnParameterImpl(ret.type, ff.returnStorage, program)
+					: new ReturnParameterImpl(ret.type, program);
+		}
+		String model = modelName(ff.model);
+		f.updateFunction(model, rp, list, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true,
+			SourceType.ANALYSIS);
+		boolean custom = !VariableUtilities.storageMatches(list, f.getParameters()) ||
+			checkReturn && !ff.returnStorage.equals(f.getReturn().getVariableStorage());
+		if (custom) {
+			if (rp != null && !checkReturn) {
+				rp = new ReturnParameterImpl(ret.type, f.getReturn().getVariableStorage(), program);
+			}
+			f.updateFunction(model, rp, list, FunctionUpdateType.CUSTOM_STORAGE, true,
+				SourceType.ANALYSIS);
+		}
+		if (f.hasVarArgs() != ff.varArgs) f.setVarArgs(ff.varArgs);
+		return true;
+	}
+
+	private String modelName(String name) {
+		CompilerSpec cs = program.getCompilerSpec();
+		if (name != null && !Function.UNKNOWN_CALLING_CONVENTION_STRING.equals(name) &&
+			cs.getCallingConvention(name) != null) return name;
+		return cs.getDefaultCallingConvention() == null ? null
+				: cs.getDefaultCallingConvention().getName();
+	}
+
+	/** Function with a signature: touch only what is undefined in it. */
+	private boolean fillSignature(Function f, FunctionFacts ff, TypeSolver solver,
+			boolean fallback) throws InvalidInputException {
+		boolean changed = false;
+		SourceType src = f.getSignatureSource();
+		Parameter[] ps = f.getParameters();
+		for (int i = 0; i < ps.length; i++) {
+			DataType old = ps[i].getDataType();
+			Key k = Key.param(ff.entry, i);
+			if (ps[i].isAutoParameter() || !writable(k, old, src)) continue;
+			DataType shown = i < ff.params.size() ? ff.params.get(i).type : null;
+			Choice c = choose(k, solver, shown, ps[i].getLength(), fallback);
+			if (c == null || c.type.isEquivalent(old)) continue;
+			fixed(k, f, ps[i].getName(), old, c);
+			if (!cfg.dryRun) {
+				SourceType ps0 = ps[i].getSource();
+				ps[i].setDataType(c.type, ps0 == SourceType.DEFAULT ? SourceType.ANALYSIS : ps0);
+			}
+			changed = true;
+		}
+		DataType old = f.getReturnType();
+		if (writable(Key.ret(ff.entry), old, src)) {
+			Choice c = chooseReturn(f, ff, solver, fallback);
+			if (c != null && c.type.isEquivalent(old)) c = null;
+			// with custom storage the register is fixed: the width cannot be changed
+			if (c != null && (!f.hasCustomVariableStorage() ||
+				c.type.getLength() == old.getLength())) {
+				fixed(Key.ret(ff.entry), f, "return", old, c);
+				if (!cfg.dryRun) f.setReturnType(c.type, src);
+				changed = true;
+			}
+		}
+		return changed;
+	}
+
+	/** Every direct caller was decompiled, so "nobody uses the result" can be trusted. */
+	private boolean callersKnown(Function f) {
+		List<Address> targets = new ArrayList<>();
+		targets.add(f.getEntryPoint());
+		Address[] thunks = f.getFunctionThunkAddresses(true);
+		if (thunks != null) targets.addAll(Arrays.asList(thunks));
+		FunctionManager fm = program.getFunctionManager();
+		for (Address t : targets) {
+			for (Reference r : program.getReferenceManager().getReferencesTo(t)) {
+				if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
+				Function c = fm.getFunctionContaining(r.getFromAddress());
+				if (c == null) return false;
+				if (!c.isThunk() && !c.equals(f) && !facts.containsKey(c.getEntryPoint())) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	// ------------------------------------------------------------------ globals
+	private void commitGlobals(TypeSolver solver, boolean fallback, Set<Address> changed)
+			throws CancelledException {
+		Set<Address> touched = new HashSet<>();
+		TreeMap<Address, Integer> all = solver.globals();
+		Listing listing = program.getListing();
+		for (Map.Entry<Address, Integer> e : all.entrySet()) {
+			monitor.checkCancelled();
+			Address a = e.getKey();
+			int size = e.getValue();
+			if (solver.mixedAccess(a) || overlaps(all, a, size)) continue;
+			Key k = Key.global(a);
+			Choice c = choose(k, solver, null, size, fallback);
+			if (c == null || c.type.getLength() != size) continue;
+			MemoryBlock b = program.getMemory().getBlock(a);
+			// stay inside real memory: ELF section headers and the like live in their own spaces
+			if (b == null || !a.isLoadedMemoryAddress() || b.isExternalBlock() || b.isExecute() || !b.contains(a.add(size - 1))) {
+				continue;
+			}
+			Data d = listing.getDefinedDataAt(a);
+			if (d != null && (d.getLength() > size || c.type.isEquivalent(d.getDataType()) ||
+				!writable(k, d.getDataType(), SourceType.DEFAULT))) continue;
+			if (d == null && listing.getDefinedDataContaining(a) != null) continue;
+			Data next = listing.getDefinedDataAfter(a);
+			if (next != null && next.getAddress().hasSameAddressSpace(a) &&
+				next.getAddress().subtract(a) < size) continue;
+			Symbol s = program.getSymbolTable().getPrimarySymbol(a);
+			String name = s == null ? "DAT_" + a : s.getName();
+			if (!cfg.dryRun) {
+				try {
+					DataUtilities.createData(program, a, c.type, size,
+						d != null ? DataUtilities.ClearDataMode.CLEAR_SINGLE_DATA
+								: DataUtilities.ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+				}
+				catch (ghidra.program.model.util.CodeUnitInsertionException x) {
+					continue;
+				}
+			}
+			fixed(k, null, a + " " + name, d == null ? DataType.DEFAULT : d.getDataType(), c);
+			touched.add(a);
+		}
+		if (touched.isEmpty()) return;
+		for (FunctionFacts f : facts.values()) {
+			if (!Collections.disjoint(f.globals.keySet(), touched)) changed.add(f.entry);
+		}
+	}
+
+	/** Another access starts inside this one: an array or structure, not a plain variable. */
+	private static boolean overlaps(TreeMap<Address, Integer> all, Address a, int size) {
+		Map.Entry<Address, Integer> n = all.higherEntry(a), p = all.lowerEntry(a);
+		return n != null && n.getKey().hasSameAddressSpace(a) && n.getKey().subtract(a) < size ||
+			p != null && p.getKey().hasSameAddressSpace(a) && a.subtract(p.getKey()) < p.getValue();
+	}
+
+	// ------------------------------------------------------------------ locals
+	private void fixLocals(Set<Address> dirty) throws CancelledException {
+		Set<Address> todo = new TreeSet<>(dirty);
+		for (FunctionFacts f : facts.values()) {
+			if (cfg.locals && !f.locals.isEmpty()) todo.add(f.entry);
+			else if (cfg.stackFrame && hasOpenStack(f.entry)) todo.add(f.entry);
+		}
+		List<Function> list = functions(todo);
+		int chunk = 32 * Math.max(1, Runtime.getRuntime().availableProcessors());
+		for (int i = 0; i < list.size(); i += chunk) {
+			List<Function> part = list.subList(i, Math.min(list.size(), i + chunk));
+			long t = System.currentTimeMillis();
+			for (FunctionFacts f : decompile(part, true)) {
+				monitor.checkCancelled();
+				applyLocals(f);
+				f.frame.clear();
+				for (FunctionFacts.Local l : f.locals) {
+					l.symbol = null;
+					l.high = null;
+				}
+				f.vague.clear();
+				f.records = List.of();
+				facts.put(f.entry, f);
+			}
+			if (report != null) report.println("# chunk of " + part.size() + ": " +
+				(System.currentTimeMillis() - t) + " ms");
+			monitor.setMessage("Undefined types: local variables " +
+				Math.min(list.size(), i + chunk) + "/" + list.size());
+		}
+	}
+
+	private boolean hasOpenStack(Address entry) {
+		Function f = program.getFunctionManager().getFunctionAt(entry);
+		if (f == null) return false;
+		for (Variable v : f.getLocalVariables()) {
+			if (v.isStackVariable() && Types.isOpen(v.getDataType())) return true;
+		}
+		return false;
+	}
+
+	private void applyLocals(FunctionFacts ff) {
+		Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+		// Callee signatures are in the program by now, so this function alone is enough
+		TypeSolver solver = new TypeSolver(program, Map.of(ff.entry, ff));
+		solver.solve();
+		Set<HighSymbol> done = Collections.newSetFromMap(new IdentityHashMap<>());
+		if (cfg.locals) {
+			localObjects(f, ff, done);
+			for (Iterator<FunctionFacts.Local> it = ff.locals.iterator(); it.hasNext();) {
+				FunctionFacts.Local l = it.next();
+				if (l.name.startsWith("in_") || l.name.startsWith("unaff_") ||
+					l.name.startsWith("extraout_")) continue;
+				TypeSolver.Result r = l.group == null ? null : solver.get(l.group, cfg.minStrength);
+				Choice c = r != null ? choose(r, null, l.type.getLength(), false, false)
+						: buffer(l, solver);
+				if (c == null) {
+					c = choose(null, l.type, l.type.getLength(),
+						l.group == null || solver.conflicted(l.group), cfg.integerFallback);
+				}
+				if (c == null || Types.isGenericPointer(c.type) && Types.isPointer(l.type)) continue;
+				if (c.type.getLength() != l.type.getLength()) continue;
+				if (update(f, l.symbol, l.name, l.type, c)) {
+					stats.locals++;
+					if (c.bySize) stats.fallback++;
+					done.add(l.symbol);
+					it.remove();
+				}
+			}
+		}
+		if (cfg.stackFrame) {
+			for (HighSymbol s : ff.frame) {
+				if (done.contains(s) || Types.isOpen(s.getDataType())) continue;
+				DataType old = openFrameType(f, s);
+				if (old == null) continue;
+				if (update(f, s, s.getName(), old,
+					new Choice(Types.storable(s.getDataType(), dtm), "decompiler", false))) stats.stack++;
+			}
+		}
+	}
+
+	/** Type of the undefined frame variables s would replace; null if it would hit a typed one. */
+	private static DataType openFrameType(Function f, HighSymbol s) {
+		DataType old = null;
+		for (Variable v : f.getLocalVariables()) {
+			if (!v.isStackVariable() || !v.getVariableStorage().intersects(s.getStorage())) continue;
+			if (!Types.isOpen(v.getDataType())) return null;
+			if (v.getStackOffset() == s.getStorage().getStackOffset()) old = v.getDataType();
+		}
+		return old;
+	}
+
+	/** Undefined stack buffer whose address goes to a typed pointer. */
+	private Choice buffer(FunctionFacts.Local l, TypeSolver solver) {
+		DataType found = null;
+		List<TypeSolver.Result> rs = new ArrayList<>();
+		for (Key k : l.addressTo) rs.add(solver.get(k, cfg.minStrength));
+		for (FunctionFacts.Group g : l.addressIn) rs.add(solver.get(g, cfg.minStrength));
+		int size = l.type.getLength();
+		for (TypeSolver.Result r : rs) {
+			if (r == null || Types.isGenericPointer(r.type()) ||
+				!(Types.strip(r.type()) instanceof Pointer p)) continue;
+			DataType t = Types.normalize(p.getDataType(), dtm);
+			if (t == null || Types.isOpen(t)) continue;
+			if (found != null && !found.isEquivalent(t)) return null;
+			found = t;
+		}
+		if (found == null) return null;
+		int len = found.getLength();
+		if (len == size) return new Choice(found, "address passed", false);
+		if (Types.isComposite(found) || Types.isPointer(found) || size % len != 0 ||
+			len > 2 && size / len < 4) return null;
+		return new Choice(new ArrayDataType(found, size / len, len, dtm), "address passed", false);
+	}
+
+	private boolean update(Function f, HighSymbol s, String name, DataType old, Choice c) {
+		if (!cfg.dryRun) {
+			try {
+				String n = rename(name, c.type);
+				try {
+					HighFunctionDBUtil.updateDBVariable(s, n, c.type, SourceType.ANALYSIS);
+				}
+				catch (DuplicateNameException e) {
+					HighFunctionDBUtil.updateDBVariable(s, null, c.type, SourceType.ANALYSIS);
+				}
+			}
+			catch (InvalidInputException | DuplicateNameException | RuntimeException e) {
+				note("FAILED", f, name, old, c.type, e.getMessage());
+				return false;
+			}
+		}
+		note("FIXED", f, name, old, c.type, c.why);
+		return true;
+	}
+
+	/** uVar3 that turned out to be an int becomes iVar3, as the decompiler would name it. */
+	static String rename(String name, DataType dt) {
+		java.util.regex.Matcher m =
+			java.util.regex.Pattern.compile("[a-z]{1,4}Var(\\d+)").matcher(name);
+		return m.matches() ? prefix(dt) + "Var" + m.group(1) : null;
+	}
+
+	private static String prefix(DataType dt) {
+		DataType b = Types.strip(dt);
+		if (b instanceof Pointer p) {
+			DataType t = Types.strip(p.getDataType());
+			return "p" + (t == null || t instanceof VoidDataType ? "v"
+					: t instanceof Pointer ? "p" : prefix(t));
+		}
+		if (b instanceof BooleanDataType || b instanceof ByteDataType) return "b";
+		if (b instanceof CharDataType) return "c";
+		if (b instanceof FloatDataType) return "f";
+		if (b instanceof AbstractFloatDataType) return "d";
+		if (b instanceof Array || b instanceof Composite) return "a";
+		if (b instanceof AbstractIntegerDataType i) {
+			if (!i.isSigned()) return "u";
+			return i.getLength() == 8 ? "l" : i.getLength() == 2 ? "s" : "i";
+		}
+		return "u";
+	}
+
+	// ------------------------------------------------------------------ reporting
+	private void fixed(Key k, Function f, String what, DataType old, Choice c) {
+		if (c.bySize && fellBack.add(k)) stats.fallback++;
+		if (records.containsKey(k) && "used as record".equals(c.why)) stats.structureUses++;
+		if (counted.add(k)) {
+			switch (k.kind()) {
+				case PARAM -> stats.params++;
+				case GLOBAL -> stats.globals++;
+				case RETURN -> {
+					if (c.type instanceof VoidDataType) stats.voids++;
+					else stats.returns++;
+				}
+			}
+		}
+		note("FIXED", f, what, old, c.type, c.why);
+	}
+
+	private void note(String tag, Function f, String what, DataType old, DataType now,
+			String why) {
+		if (report == null) return;
+		report.println(tag + "\t" +
+			(f == null ? "global" : f.getEntryPoint() + " " + f.getName(true)) + "\t" + what +
+			"\t" + (old == null ? "" : old.getName()) + " -> " + (now == null ? "" : now.getName()) +
+			"\t" + (why == null ? "" : why));
+	}
+
+	private void countOpen(TypeSolver solver) {
+		FunctionManager fm = program.getFunctionManager();
+		for (FunctionFacts ff : facts.values()) {
+			Function f = fm.getFunctionAt(ff.entry);
+			boolean none = f.getSignatureSource() == SourceType.DEFAULT;
+			for (int i = 0; i < ff.params.size(); i++) {
+				Parameter p = none ? null : f.getParameter(i);
+				DataType t = p != null ? p.getDataType() : ff.params.get(i).type;
+				if (!Types.isOpen(t)) continue;
+				stats.openParams++;
+				open(f, ff.params.get(i).name, t, solver.conflict(Key.param(ff.entry, i)));
+			}
+			if (Types.isOpen(f.getReturnType())) {
+				stats.openReturns++;
+				open(f, "return", ff.returnType, solver.conflict(Key.ret(ff.entry)));
+			}
+			for (FunctionFacts.Local l : ff.locals) {
+				stats.openLocals++;
+				open(f, l.name, l.type, null);
+			}
+		}
+		for (Address a : solver.globals().keySet()) {
+			Data d = program.getListing().getDefinedDataAt(a);
+			if (d != null && !Types.isOpen(d.getDataType())) continue;
+			stats.openGlobals++;
+			open(null, "global " + a, d == null ? null : d.getDataType(),
+				solver.mixedAccess(a) ? "accessed in several sizes" : solver.conflict(Key.global(a)));
+		}
+	}
+
+	private void open(Function f, String what, DataType t, String conflict) {
+		note("OPEN", f, what, t, t, conflict == null ? "no evidence" : "conflict: " + conflict);
+	}
+}

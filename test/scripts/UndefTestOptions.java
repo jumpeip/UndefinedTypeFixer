@@ -1,0 +1,25 @@
+// Pre-script: key:value arguments. pdb:false fixer:false report:<file> fallback:true
+import ghidra.app.script.GhidraScript;
+
+public class UndefTestOptions extends GhidraScript {
+	@Override
+	protected void run() throws Exception {
+		for (String a : getScriptArgs()) {
+			int i = a.indexOf(':');
+			String k = a.substring(0, i), v = a.substring(i + 1);
+			switch (k) {
+				case "pdb" -> {
+					setAnalysisOption(currentProgram, "PDB Universal", v);
+					setAnalysisOption(currentProgram, "PDB MSDIA", v);
+				}
+				case "paramid" -> setAnalysisOption(currentProgram, "Decompiler Parameter ID", v);
+				case "fixer" -> setAnalysisOption(currentProgram, "Undefined Type Fixer", v);
+				case "report" -> setAnalysisOption(currentProgram,
+					"Undefined Type Fixer.Report file", v);
+				case "fallback" -> setAnalysisOption(currentProgram,
+					"Undefined Type Fixer.Use integers when nothing is known", v);
+				default -> throw new IllegalArgumentException(a);
+			}
+		}
+	}
+}
