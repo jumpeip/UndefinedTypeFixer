@@ -1,9 +1,10 @@
 # Headless run of the extension in a throwaway Ghidra profile (your own one is not touched).
 # Every tag has its own folder below test\work, so runs with different tags can go in parallel.
 # usage: run_test.ps1 -Exe <file> -Tag <name> [-Mode fix|base|truth] [-Fallback]
+#   -Also <folder> = another installed extension to run with, for example FlirtAnalyzer for Delphi programs
 #   quick = apply the extension to the project a -Mode base run left behind (result is tagged fix)
 #   fix = extension on, no PDB   base = extension off, no PDB   truth = extension off, PDB on
-param([string]$Exe, [string]$Tag, [ValidateSet('fix', 'base', 'truth', 'quick')][string]$Mode = 'fix', [switch]$Fallback, [switch]$NoParamId, [switch]$Retype,
+param([string]$Exe, [string]$Tag, [ValidateSet('fix', 'base', 'truth', 'quick')][string]$Mode = 'fix', [switch]$Fallback, [switch]$NoParamId, [switch]$Retype, [string]$Also,
       [string]$Ghidra = $env:GHIDRA_INSTALL_DIR)
 $ErrorActionPreference = 'Continue'
 if (-not $Ghidra) { throw "Set -Ghidra or GHIDRA_INSTALL_DIR" }
@@ -20,6 +21,7 @@ $ext = Join-Path $env:APPDATA "ghidra\$(Split-Path -Leaf $Ghidra)\Extensions"
 New-Item -ItemType Directory -Force $ext | Out-Null
 $zip = Get-ChildItem (Join-Path $root 'dist\*.zip') | Sort-Object LastWriteTime | Select-Object -Last 1
 Expand-Archive $zip.FullName -DestinationPath $ext -Force
+if ($Also) { Copy-Item -Recurse $Also $ext }
 Copy-Item (Join-Path $root 'test\scripts\*.java') $S
 Set-Location $work
 $log = Join-Path $work 'run.log'; $dump = Join-Path $work 'dump.tsv'

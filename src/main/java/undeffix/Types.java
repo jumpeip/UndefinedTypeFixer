@@ -36,6 +36,11 @@ final class Types {
 		return ptr && dt != null && !(dt instanceof DefaultDataType) && Undefined.isUndefined(dt);
 	}
 
+	/** "undefined *", or "code *" when it comes from the decompiler. */
+	static boolean isDefaultPointer(DataType dt) {
+		return dt instanceof Pointer p && (p.getDataType() == null || p.getDataType() instanceof DefaultDataType);
+	}
+
 	/** Anything this extension tries to improve. */
 	static boolean isOpen(DataType dt) {
 		return isUndefined(dt) || isUndefinedPointer(dt);

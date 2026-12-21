@@ -43,8 +43,13 @@ final class FunctionFacts {
 		int registerClass;
 		String name;
 		int size;
+		int index;
 		DataType type;
 		VariableStorage storage;
+		/** Never read. */
+		boolean unused;
+		/** Not a parameter at all, see {@link Prologue}. */
+		boolean phantom;
 	}
 
 	/** A local variable the decompiler shows as undefined. */
@@ -126,8 +131,35 @@ final class FunctionFacts {
 	}
 
 	// ------------------------------------------------------------------ grouping
-	private static boolean open(HighVariable h) {
-		return h != null && !(h instanceof HighConstant) && Types.isOpen(h.getDataType());
+	private boolean open(HighVariable h) {
+		return h != null && !(h instanceof HighConstant) &&
+			(Types.isOpen(h.getDataType()) || untypedPointer(h));
+	}
+
+	private final Map<HighVariable, Boolean> untyped = new IdentityHashMap<>();
+
+	/** "undefined *" and "code *" are the same type here; only the latter is called. */
+	private boolean untypedPointer(HighVariable h) {
+		if (!Types.isDefaultPointer(h.getDataType())) return false;
+		return untyped.computeIfAbsent(h, x -> {
+			for (Varnode v : x.getInstances()) {
+				for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+					PcodeOp u = it.next();
+					if (u.getOpcode() == PcodeOp.CAST && u.getOutput().getLoneDescend() != null) {
+						v = u.getOutput();
+						u = v.getLoneDescend();
+						if (u.getOpcode() == PcodeOp.CALLIND && u.getInput(0) == v) return false;
+						break;
+					}
+					if (u.getOpcode() == PcodeOp.CALLIND && u.getInput(0) == v) return false;
+				}
+			}
+			return true;
+		});
+	}
+
+	private boolean pointerOpen(HighVariable h) {
+		return Types.isUndefinedPointer(h.getDataType()) || untypedPointer(h);
 	}
 
 	private HighVariable find(HighVariable h) {
@@ -145,17 +177,16 @@ final class FunctionFacts {
 		return h != null && h.getSize() == v.getSize();
 	}
 
-	private static boolean sameKind(HighVariable a, HighVariable b) {
-		return a.getSize() == b.getSize() && Types.isUndefinedPointer(a.getDataType()) == Types
-				.isUndefinedPointer(b.getDataType());
+	private boolean sameKind(HighVariable a, HighVariable b) {
+		return a.getSize() == b.getSize() && pointerOpen(a) == pointerOpen(b);
 	}
 
 	private Group group(HighVariable h) {
 		HighVariable r = find(h);
 		Group g = groupOf.get(r);
 		if (g == null) {
-			g = new Group(r.getSize(), Types.isUndefinedPointer(r.getDataType()));
-			if (g.pointer) {
+			g = new Group(r.getSize(), pointerOpen(r));
+			if (g.pointer && Types.isUndefinedPointer(r.getDataType())) {
 				g.width = ((Pointer) r.getDataType()).getDataType().getLength();
 			}
 			groupOf.put(r, g);
@@ -255,6 +286,10 @@ final class FunctionFacts {
 			case PcodeOp.CALL:
 				call(op);
 				break;
+			case PcodeOp.CALLOTHER:
+				String n = program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset());
+				if (out != null && n != null && n.startsWith("cpuid")) registers(out, 0);
+				break;
 			case PcodeOp.CALLIND:
 				Varnode t = op.getInput(0);
 				if (whole(t) && open(t.getHigh())) {
@@ -278,6 +313,17 @@ final class FunctionFacts {
 				break;
 			default:
 				break;                             // the decompiler has used these already
+		}
+	}
+
+	/** cpuid gives a pointer to four registers. */
+	private void registers(Varnode v, int depth) {
+		if (whole(v) && open(v.getHigh()) && v.getSize() == ptrSize) {
+			add(group(v.getHigh()), Types.pointerTo(UnsignedIntegerDataType.dataType, ptrSize, dtm), 0.9, "cpuid result");
+		}
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext() && depth < 3;) {
+			PcodeOp u = it.next();
+			if (u.getOpcode() == PcodeOp.CAST || u.getOpcode() == PcodeOp.COPY) registers(u.getOutput(), depth + 1);
 		}
 	}
 
@@ -392,7 +438,7 @@ final class FunctionFacts {
 			}
 		}
 		else {
-			Evidence e = typed(h);
+			Evidence e = typed(h, v);
 			share(k, e.type(), 0.95 * e.strength(), why);
 		}
 	}
@@ -407,9 +453,46 @@ final class FunctionFacts {
 		return new Evidence(t, Types.rank(t), "");
 	}
 
-	/** *(T *)h or *(T *)(h + small constant). */
+	/**
+	 * The same for one value: the decompiler often keeps unrelated values in one variable, and what
+	 * is done with another one says nothing about this one.
+	 */
+	private Evidence typed(HighVariable h, Varnode v) {
+		DataType t = h.getDataType();
+		if (h.getSize() == ptrSize && Types.strip(t) instanceof AbstractIntegerDataType &&
+			!Types.isNamed(t)) {
+			PcodeOp d = v.getDef();
+			for (int i = 0; i < 8 && d != null &&
+				(d.getOpcode() == PcodeOp.COPY || d.getOpcode() == PcodeOp.CAST); i++) {
+				v = d.getInput(0);
+				d = v.getDef();
+			}
+			if (valueUsedAsAddress(v, Collections.newSetFromMap(new IdentityHashMap<>()))) {
+				return new Evidence(Types.voidPointer(ptrSize, dtm), 0.62, "used as address");
+			}
+		}
+		return new Evidence(t, Types.rank(t), "");
+	}
+
+	private static boolean valueUsedAsAddress(Varnode v, Set<Varnode> seen) {
+		if (!seen.add(v)) return false;
+		if (usedAsAddress(List.of(v))) return true;
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+			PcodeOp u = it.next();
+			int op = u.getOpcode();
+			if ((op == PcodeOp.COPY || op == PcodeOp.CAST || op == PcodeOp.MULTIEQUAL ||
+				op == PcodeOp.INDIRECT) && valueUsedAsAddress(u.getOutput(), seen)) return true;
+		}
+		return false;
+	}
+
 	private static boolean usedAsAddress(HighVariable h) {
-		for (Varnode v : h.getInstances()) {
+		return usedAsAddress(Arrays.asList(h.getInstances()));
+	}
+
+	/** *(T *)h or *(T *)(h + small constant). */
+	private static boolean usedAsAddress(List<Varnode> values) {
+		for (Varnode v : values) {
 			for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
 				PcodeOp u = it.next();
 				if (dereferenced(u, v)) return true;
@@ -654,6 +737,64 @@ final class FunctionFacts {
 				r.getName().equals("EDX"));
 	}
 
+	private Boolean reserves;
+
+	private boolean reservesSpace() {
+		if (reserves == null) reserves = Prologue.onlyReservesSpace(hf.getFunction());
+		return reserves;
+	}
+
+	private static boolean isEcx(VariableStorage s) {
+		return s != null && s.isRegisterStorage() && s.getRegister() != null && s.getRegister().getName().equals("ECX");
+	}
+
+	private static boolean passedOn(HighVariable h) {
+		if (h == null) return false;
+		for (Varnode v : h.getInstances()) {
+			for (Iterator<PcodeOp> it = v.getDescendants(); v.isInput() && it.hasNext();) {
+				int op = it.next().getOpcode();
+				if (op == PcodeOp.CALL || op == PcodeOp.CALLIND) return true;
+			}
+		}
+		return false;
+	}
+
+	private static Varnode incoming(HighVariable h) {
+		for (Varnode v : h.getInstances()) if (v.isInput()) return v;
+		return h.getRepresentative();
+	}
+
+	/**
+	 * A parameter pushed as 4 bytes of which only the low one or two are ever read: char, bool or
+	 * short. Anything else is not narrowed.
+	 */
+	private void narrow(Param p, HighVariable h) {
+		if (ptrSize != 4 || p.size != 4 || h == null || h.getSize() != 4 || !p.storage.isStackStorage() ||
+			program.getLanguage().isBigEndian() || Types.isNamed(p.type) ||
+			!Types.isUndefined(p.type) && !Types.isPlainNumber(p.type, 4)) return;
+		int used = 0;
+		for (Varnode v : h.getInstances()) {
+			if (!v.isInput()) continue;
+			for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+				PcodeOp u = it.next();                 // a test of flags says nothing about the width
+				if (u.getOpcode() == PcodeOp.INT_AND && !(u.getInput(1).isConstant() &&
+					(u.getInput(1).getOffset() == 0xff || u.getInput(1).getOffset() == 0xffff))) return;
+			}
+			int n = consumed(v, 0);
+			if (n < 0) return;
+			used = Math.max(used, n);
+		}
+		if (used != 1 && used != 2) return;
+		try {
+			p.storage = new VariableStorage(program, p.storage.getStackOffset(), used);
+			p.size = used;
+			p.type = Undefined.getUndefinedDataType(used);
+		}
+		catch (ghidra.util.exception.InvalidInputException e) {
+			// stays as it is
+		}
+	}
+
 	private void prototype(List<PcodeOpAST> ops) {
 		FunctionPrototype proto = hf.getFunctionPrototype();
 		model = proto.getModelName();
@@ -664,6 +805,7 @@ final class FunctionFacts {
 		for (int i = 0; i < map.getNumParams(); i++) {
 			HighSymbol s = map.getParamSymbol(i);
 			Param p = new Param();
+			p.index = i;
 			p.name = s.getName();
 			p.size = s.getSize();
 			p.type = s.getDataType();
@@ -672,9 +814,12 @@ final class FunctionFacts {
 			params.add(p);
 			Key k = Key.param(entry, i);
 			HighVariable h = s.getHighVariable();
-			if (!Types.isOpen(p.type)) {
+			p.unused = h == null || Arrays.stream(h.getInstances()).noneMatch(v -> v.getDescendants().hasNext());
+			p.phantom = isEcx(p.storage) && !passedOn(h) && reservesSpace();
+			if (hf.getFunction().getSignatureSource() == ghidra.program.model.symbol.SourceType.DEFAULT) narrow(p, h);
+			if (!Types.isOpen(p.type) && !(h != null && h.getSize() == p.size && untypedPointer(h))) {
 				Evidence e = h != null && h.getSize() == p.size && !Types.isOpen(h.getDataType())
-						? typed(h) : new Evidence(p.type, Types.rank(p.type), "");
+						? typed(h, incoming(h)) : new Evidence(p.type, Types.rank(p.type), "");
 				share(k, e.type(), 0.97 * e.strength(), "own use");
 				continue;
 			}
@@ -709,6 +854,7 @@ final class FunctionFacts {
 					k -> k.kind() == Key.Kind.PARAM && k.addr().equals(entry));
 			}
 		}
+		if (any && ResultWidth.onlyLowByte(hf.getFunction(), returnStorage)) returnsLowByte = true;
 		if (!any) returnsOnlyConstants = returnsOnlyFlags = returns32 = false;
 	}
 
@@ -781,7 +927,9 @@ final class FunctionFacts {
 			if (s.isParameter() || s.isGlobal()) continue;
 			if (s.getName().startsWith("in_") && s.getHighVariable() != null &&
 				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET") &&
-				!(isResultRegister(st) && onlyLeftover(s.getHighVariable()))) {
+				!(isResultRegister(st) && onlyLeftover(s.getHighVariable())) &&
+				!s.getName().equals("in_XCR0") &&
+				!(isEcx(st) && !passedOn(s.getHighVariable()) && reservesSpace())) {
 				inconsistent = true;
 			}
 			if (ThreadBlock.isPointerToIt(s, ptrSize) && !s.isTypeLocked()) {

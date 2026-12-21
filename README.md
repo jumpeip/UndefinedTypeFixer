@@ -91,6 +91,19 @@ The types are also there as archives, for use without the analyzer: `data/typein
 initialization order lists of modules lead into the middle of an entry, so they have structures of their own:
 `LDR_ENTRY_FROM_MEMORY_ORDER` and `LDR_ENTRY_FROM_INIT_ORDER`.
 
+## Delphi
+
+Functions of the units System and SysUtils that have a name get the types of their declaration: `AnsiString`, `WideString`,
+`PAnsiChar` and so on, which then spread to the code using them. The names have to come from elsewhere, for example from FLIRT
+signatures ([FlirtAnalyzer](https://github.com/jumpeip/FlirtAnalyzer)) or Function ID. A declaration is only used if the number and
+sizes of the parameters agree. Types you set are kept.
+
+## Parameters that are none
+
+`push ecx` at the start of an x86 function often only makes room for a local variable, but is taken for a parameter in ECX.
+Such parameters are removed. The other way round, when a called function turns out to take its object in ECX, the
+signature this extension gave to the caller is worked out again.
+
 ## Options
 
 | Option | Default | |
@@ -108,6 +121,7 @@ initialization order lists of modules lead into the middle of an entry, so they 
 | Recognize std::string and std::vector | on | Microsoft only |
 | Replace vague types set by other analyzers with structures | off | also covers `longlong`, `void *` etc. that Decompiler Parameter ID had set |
 | Type the Windows thread block (FS, GS) | on | |
+| Declare Delphi library functions | on | needs names |
 | Use integers when nothing is known | off | removes more undefined types, by guessing |
 | Report file | | |
 
@@ -118,13 +132,13 @@ decompiler showed as undefined before are counted.
 
 | | right type | new structure | pointer, other or vague target | wrong | still undefined |
 |---|---|---|---|---|---|
-| x64 C + static CRT | 51% | 16% | 15% | 5% | 12% |
-| x86 C + static CRT | 39% | 6% | 8% | 6% | 41% |
+| x64 C + static CRT | 52% | 16% | 15% | 4% | 12% |
+| x86 C + static CRT | 39% | 6% | 8% | 5% | 41% |
 | x64 C++ application | 41% | 24% | 23% | 5% | 7% |
 | x64 C, Decompiler Parameter ID off | 49% | 18% | 13% | 11% | 10% |
-| x86 C, Decompiler Parameter ID off | 39% | 5% | 12% | 12% | 31% |
+| x86 C, Decompiler Parameter ID off | 44% | 5% | 12% | 8% | 31% |
 | x64 C++ classes sample | 43% | 14% | 16% | 6% | 22% |
-| x86 C++ classes sample | 39% | 6% | 9% | 6% | 39% |
+| x86 C++ classes sample | 40% | 6% | 9% | 5% | 39% |
 
 The x64 rows other than the first were measured with earlier versions; the one with Decompiler Parameter ID off
 before class recovery was added.
@@ -160,6 +174,8 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
   end up merged.
 - Fields are found from accesses only: untouched ones are missing, and a wide copy can hide two small
   fields. Field names are Ghidra's defaults.
+- Values that are only copied, parameters that are never used, and those only passed to virtual functions stay undefined:
+  nothing in the code tells their type.
 - Functions that read registers which are neither parameters nor set are skipped, because their
   parameter list is unreliable. In Go programs with an unrecognized runtime that is most functions.
 - Stack frame variables the decompiler never shows (saved registers, spills) stay undefined.

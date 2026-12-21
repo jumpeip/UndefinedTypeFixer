@@ -38,6 +38,7 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 	static final String OPT_RETYPE = "Replace vague types set by other analyzers with structures";
 	static final String OPT_FALLBACK = "Use integers when nothing is known";
 	static final String OPT_TEB = "Type the Windows thread block (FS, GS)";
+	static final String OPT_DELPHI = "Declare Delphi library functions";
 	static final String OPT_REPORT = "Report file";
 
 	private final TypeFixer.Settings cfg = new TypeFixer.Settings();
@@ -128,6 +129,9 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 		o.registerOption(OPT_TEB, cfg.threadBlock, null,
 			"Windows user mode programs, and raw binaries imported with a Windows compiler: FS_OFFSET " +
 				"(x86) and GS_OFFSET (x64) become TEB *, with the PEB, the list of modules and the process parameters.");
+		o.registerOption(OPT_DELPHI, cfg.delphi, null,
+			"Gives functions of System and SysUtils their declared types (AnsiString, PChar, ...). They need their names " +
+				"first, for example from FLIRT signatures.");
 		o.registerOption(OPT_REPORT, reportPath, null,
 			"Optional text file listing every change, the reason for it, and what stayed " +
 				"undefined. Appended to.");
@@ -155,6 +159,7 @@ public class UndefinedTypeAnalyzer extends AbstractAnalyzer {
 		cfg.retypeAnalysis = o.getBoolean(OPT_RETYPE, cfg.retypeAnalysis);
 		cfg.integerFallback = o.getBoolean(OPT_FALLBACK, cfg.integerFallback);
 		cfg.threadBlock = o.getBoolean(OPT_TEB, cfg.threadBlock);
+		cfg.delphi = o.getBoolean(OPT_DELPHI, cfg.delphi);
 		reportPath = o.getString(OPT_REPORT, reportPath);
 	}
 }

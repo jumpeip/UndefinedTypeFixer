@@ -47,6 +47,8 @@ public final class TypeFixer {
 		public boolean stdTypes = true;
 		/** FS and GS lead to the TEB in Windows programs. */
 		public boolean threadBlock = true;
+		/** Declared types for Delphi library functions that have a name. */
+		public boolean delphi = true;
 		public boolean integerFallback = false;
 		public boolean dryRun = false;
 	}
@@ -55,6 +57,8 @@ public final class TypeFixer {
 		public int functions, failed, inconsistent, rounds;
 		public int params, returns, voids, locals, stack, globals, fallback;
 		public int structures, structureUses, classes, methods, stdTypes;
+		/** Library functions typed from their declaration, and parameters that were none. */
+		public int library, phantoms;
 		/** Uses of the thread environment block. */
 		public int threadBlock;
 		/** Functions nobody had found, and wrong Function ID names replaced. */
@@ -76,7 +80,7 @@ public final class TypeFixer {
 				functions, rounds, params, returns, voids, locals, stack, globals,
 				fallback > 0 ? " (" + fallback + " by size only)" : "", structures,
 				classes, methods, stdTypes, structureUses, openParams, openReturns,
-				openLocals, openGlobals, (threadBlock > 0 ? "; typed " + threadBlock + " pointers to the thread or process block" : "") + (created > 0 ? "; found " + created + " missed functions" : "") +
+				openLocals, openGlobals, (library > 0 ? "; typed " + library + " Delphi library functions" : "") + (phantoms > 0 ? "; removed " + phantoms + " parameters that are none" : "") + (threadBlock > 0 ? "; typed " + threadBlock + " pointers to the thread or process block" : "") + (created > 0 ? "; found " + created + " missed functions" : "") +
 					(renamed > 0 ? "; corrected " + renamed + " Function ID names" : "") + (failed > 0 ? "; " + failed + " did not decompile" : ""),
 				inconsistent > 0 ? "; " + inconsistent + " skipped (unreliable parameters)" : "");
 		}
@@ -113,7 +117,14 @@ public final class TypeFixer {
 		stats.functions = scope.size();
 		boolean windows = cfg.threadBlock && ThreadBlock.applies(program);
 		if (windows) stats.threadBlock += new ThreadBlock(program).improveBlock(cfg.dryRun);
+		if (cfg.delphi && cfg.signatures) {
+			for (Function f : new DelphiRuntime(program).apply(cfg.dryRun)) {
+				stats.library++;
+				note("LIBRARY", f, "", null, null, "declaration of the Delphi runtime library");
+			}
+		}
 		refresh(scope);
+		if (cfg.signatures && !cfg.dryRun) dropPhantoms();
 		if (windows) typeThreadBlock();
 		for (FunctionFacts f : facts.values()) {
 			if (f.inconsistent) stats.inconsistent++;
@@ -125,7 +136,10 @@ public final class TypeFixer {
 		int rounds = cfg.dryRun ? 1 : Math.max(1, cfg.maxRounds);
 		for (int r = 1; r <= rounds; r++) {
 			monitor.checkCancelled();
-			if (r > 1) refresh(functions(dirty));
+			if (r > 1) {
+				refresh(functions(dirty));
+				renewSignatures();
+			}
 			phase("round " + r + " decompile");
 			monitor.setMessage("Undefined types: solving (round " + r + ")");
 			solver = solved();
@@ -138,6 +152,7 @@ public final class TypeFixer {
 		if (cfg.structures) {
 			if (!dirty.isEmpty() && !cfg.dryRun) {
 				refresh(functions(dirty));
+				renewSignatures();
 				solver = solved();
 			}
 			Set<Address> changed = structures(solver);
@@ -171,6 +186,124 @@ public final class TypeFixer {
 		if (cfg.locals || cfg.stackFrame) fixLocals(dirty);
 		phase("locals");
 		countOpen(solver);
+	}
+
+	/** Signatures from other analyzers that count "push ecx" as a parameter. */
+	private void dropPhantoms() throws CancelledException {
+		Set<Address> changed = new TreeSet<>();
+		for (FunctionFacts ff : facts.values()) {
+			Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+			if (f == null || f.getSignatureSource() != SourceType.ANALYSIS || f.hasCustomVariableStorage() ||
+				f.getParameterCount() != ff.params.size()) continue;
+			int at = phantom(ff);
+			if (at < 0) continue;
+			List<Variable> keep = new ArrayList<>();
+			Parameter[] ps = f.getParameters();
+			int last = kept(ff, at);
+			try {
+				for (int i = 0; i < ps.length; i++) {
+					if (i != at && i < last) keep.add(new ParameterImpl(ps[i].getName(), ps[i].getDataType(), program));
+				}
+				ReturnParameterImpl ret = new ReturnParameterImpl(f.getReturnType(), program);
+				f.updateFunction(conventionWithout(f, ff.model), ret, keep, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true,
+					SourceType.ANALYSIS);
+				stats.phantoms += ps.length - keep.size();
+				changed.add(ff.entry);
+				note("DROPPED", f, ps[at].getName(), null, null, "only makes room on the stack");
+			}
+			catch (InvalidInputException | DuplicateNameException e) {
+				note("FAILED", f, "drop parameter", null, null, e.getMessage());
+			}
+		}
+		if (!changed.isEmpty()) refresh(functions(affected(changed)));
+	}
+
+	/** Position of the parameter that is none, -1 if all are real. */
+	private static int phantom(FunctionFacts ff) {
+		for (FunctionFacts.Param p : ff.params) if (p.phantom) return p.index;
+		return -1;
+	}
+
+	/**
+	 * Number of parameters left when the one at the given place goes and is the last: Delphi fills EAX and EDX before ECX, so
+	 * unused ones in front of it were only assumed.
+	 */
+	private static int kept(FunctionFacts ff, int at) {
+		int n = ff.params.size();
+		if (at == n - 1) while (n > 0 && (n - 1 == at || ff.params.get(n - 1).unused && ff.params.get(n - 1).storage.isRegisterStorage())) n--;
+		return n;
+	}
+
+	/** Conventions of Microsoft and GNU compilers that use ECX become the ones that do not. */
+	private String conventionWithout(Function f, String model) {
+		if (!CompilerSpec.CALLING_CONVENTION_fastcall.equals(model) && !CompilerSpec.CALLING_CONVENTION_thiscall.equals(model)) {
+			return modelName(model);
+		}
+		return modelName(Prologue.cleansStack(f) ? CompilerSpec.CALLING_CONVENTION_stdcall
+				: CompilerSpec.CALLING_CONVENTION_cdecl);
+	}
+
+	/** Functions that had no signature before this run. */
+	private final Set<Address> own = new HashSet<>();
+	private final Set<Address> renewed = new HashSet<>();
+
+	/**
+	 * Once a called function is known to take its object in ECX, its caller turns out to need one too:
+	 * the parameters we gave it were too few. Work them out again, callers of callers included.
+	 */
+	private void renewSignatures() throws CancelledException {
+		for (int i = 0; i < 6; i++) {
+			Map<Address, Runnable> old = new TreeMap<>();
+			for (FunctionFacts ff : facts.values()) {
+				Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+				if (!ff.inconsistent || f == null || !own.contains(ff.entry) || renewed.contains(ff.entry) ||
+					f.getSignatureSource() != SourceType.ANALYSIS || f.hasVarArgs()) continue;
+				old.put(ff.entry, clearSignature(f));
+			}
+			if (old.isEmpty()) return;
+			renewed.addAll(old.keySet());
+			refresh(functions(old.keySet()));
+			Set<Address> changed = new TreeSet<>();
+			TypeSolver solver = solved();
+			for (Map.Entry<Address, Runnable> e : old.entrySet()) {
+				FunctionFacts ff = facts.get(e.getKey());
+				if (ff != null && !ff.inconsistent && commitSignature(ff, solver, false)) changed.add(e.getKey());
+				else {
+					e.getValue().run();
+					changed.add(e.getKey());
+				}
+			}
+			phase("renewed " + old.size() + " signatures");
+			refresh(functions(affected(changed)));
+		}
+	}
+
+	/** Back to no signature at all; the result restores it. */
+	private Runnable clearSignature(Function f) {
+		String conv = f.getCallingConventionName();
+		boolean custom = f.hasCustomVariableStorage();
+		List<Variable> params = new ArrayList<>();
+		try {
+			for (Parameter p : f.getParameters()) params.add(new ParameterImpl(p, program));
+			ReturnParameterImpl ret = new ReturnParameterImpl(f.getReturnType(), f.getReturn().getVariableStorage(), program);
+			f.updateFunction(Function.UNKNOWN_CALLING_CONVENTION_STRING, new ReturnParameterImpl(DataType.DEFAULT, program),
+				List.of(), FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.DEFAULT);
+			f.setSignatureSource(SourceType.DEFAULT);
+			return () -> {
+				try {
+					f.updateFunction(conv, ret, params, custom ? FunctionUpdateType.CUSTOM_STORAGE
+							: FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.ANALYSIS);
+				}
+				catch (InvalidInputException | DuplicateNameException e) {
+					note("FAILED", f, "restore signature", null, null, e.getMessage());
+				}
+			};
+		}
+		catch (InvalidInputException | DuplicateNameException e) {
+			note("FAILED", f, "clear signature", null, null, e.getMessage());
+			return () -> {
+			};
+		}
 	}
 
 	/** Before anything else, because the known members type the values read from them. */
@@ -730,7 +863,7 @@ public final class TypeFixer {
 
 	/** A signature slot that may be written: open, or about to become a record. */
 	private boolean writable(Key k, DataType old, SourceType src) {
-		return Types.isOpen(old) || records.containsKey(k) && replaceable(k, old, src);
+		return Types.isOpen(old) || Types.isDefaultPointer(old) && src != SourceType.USER_DEFINED || records.containsKey(k) && replaceable(k, old, src);
 	}
 
 	private Choice choose(Key k, TypeSolver solver, DataType shown, int size, boolean fallback) {
@@ -954,7 +1087,10 @@ public final class TypeFixer {
 		if (!any && ret == null) return false;
 
 		List<Parameter> list = new ArrayList<>();
-		for (int i = 0; i < types.size(); i++) {
+		int none = phantom(ff), last = none < 0 ? types.size() : kept(ff, none);
+		if (none >= 0) stats.phantoms++;
+		for (int i = 0; i < last; i++) {
+			if (i == none) continue;
 			FunctionFacts.Param p = ff.params.get(i);
 			Choice c = types.get(i);
 			DataType dt = c != null ? c.type : p.type;
@@ -963,6 +1099,7 @@ public final class TypeFixer {
 		}
 		if (ret != null) fixed(Key.ret(ff.entry), f, "return", f.getReturnType(), ret);
 		if (cfg.dryRun) return true;
+		own.add(ff.entry);
 
 		ReturnParameterImpl rp = null;
 		boolean checkReturn = false;
@@ -973,7 +1110,7 @@ public final class TypeFixer {
 			rp = checkReturn ? new ReturnParameterImpl(ret.type, ff.returnStorage, program)
 					: new ReturnParameterImpl(ret.type, program);
 		}
-		String model = modelName(ff.model);
+		String model = none >= 0 ? conventionWithout(f, ff.model) : modelName(ff.model);
 		f.updateFunction(model, rp, list, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true,
 			SourceType.ANALYSIS);
 		boolean custom = !VariableUtilities.storageMatches(list, f.getParameters()) ||
@@ -1043,7 +1180,10 @@ public final class TypeFixer {
 			for (Reference r : program.getReferenceManager().getReferencesTo(t)) {
 				if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
 				Function c = fm.getFunctionContaining(r.getFromAddress());
-				if (c == null) return false;
+				if (c == null) {
+					if (Prologue.resultMayBeUsed(program, r.getFromAddress())) return false;
+					continue;
+				}
 				if (!c.isThunk() && !c.equals(f) && !facts.containsKey(c.getEntryPoint())) {
 					return false;
 				}
