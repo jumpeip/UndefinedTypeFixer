@@ -64,6 +64,10 @@ final class FunctionFacts {
 	final List<Local> locals = new ArrayList<>();
 	/** Local pointers of no particular type that nobody has fixed; when symbols are kept. */
 	final List<Local> vague = new ArrayList<>();
+	/** FS or GS is read here, as a pointer of no particular type. */
+	boolean usesThreadBlock;
+	/** ... and the symbol for it; when symbols are kept. */
+	final List<HighSymbol> threadBlock = new ArrayList<>(0);
 	/** Pointers and the offsets accessed through them. */
 	List<RecordFacts.Root> records = List.of();
 	/** Stack variables of any type; only filled when symbols are kept. */
@@ -89,6 +93,12 @@ final class FunctionFacts {
 	boolean returns32;
 	/** Some path sets only the low byte of the result register. */
 	boolean returnsLowByte;
+	/** Undefined 8 bytes in EDX:EAX that are not simply a parameter handed back. */
+	boolean returnsPair;
+	/** Some returned constant is neither 0 nor an address, so the result is no pointer. */
+	boolean returnsNumber;
+	/** The low byte is 0 or 1 wherever it is not another function's result. */
+	boolean returnsFlagsOrCalls;
 	/** The low byte is always 0 or 1. */
 	boolean returnsOnlyFlags;
 
@@ -426,6 +436,11 @@ final class FunctionFacts {
 		return u.getOpcode() == PcodeOp.CAST && dereferenced(u.getOutput());
 	}
 
+	/** 0xffffff00 in the given size: everything but the low byte. */
+	private static long upperMask(int size) {
+		return (size >= 8 ? -1L : (1L << size * 8) - 1) & ~0xffL;
+	}
+
 	private static final int FORWARD = -1;
 
 	/**
@@ -446,10 +461,14 @@ final class FunctionFacts {
 					if (u.getInput(1).getOffset() == 0) n = u.getOutput().getSize();
 					else if (leftover(u.getOutput())) n = 0;
 					break;
+				case PcodeOp.INT_RIGHT:
+				case PcodeOp.INT_SRIGHT:
+					if (shiftedLeftover(u)) n = 0;
+					break;
 				case PcodeOp.INT_AND:
 					if (u.getInput(1).isConstant()) {
 						long m = u.getInput(1).getOffset();
-						n = (m & 0xff) == 0 && m >> 8 == -1 ? 0 : m >>> 8 == 0 ? 1 : m >>> 16 == 0 ? 2 : m >>> 32 == 0 ? 4 : n;
+						n = m == upperMask(v.getSize()) ? 0 : m >>> 8 == 0 ? 1 : m >>> 16 == 0 ? 2 : m >>> 32 == 0 ? 4 : n;
 					}
 					break;
 				case PcodeOp.COPY:
@@ -475,6 +494,73 @@ final class FunctionFacts {
 			if ((u.getOpcode() == PcodeOp.COPY || u.getOpcode() == PcodeOp.CAST) &&
 				leftover(u.getOutput())) continue;
 			return false;
+		}
+		return true;
+	}
+
+	/** CONCAT31((int3)(v >> 8), low): the other way to write the same. */
+	private static boolean shiftedLeftover(PcodeOp shift) {
+		Varnode by = shift.getInput(1);
+		if (!by.isConstant() || by.getOffset() < 8 || by.getOffset() % 8 != 0) return false;
+		for (Iterator<PcodeOp> it = shift.getOutput().getDescendants(); it.hasNext();) {
+			PcodeOp u = it.next();
+			if (u.getOpcode() != PcodeOp.SUBPIECE || u.getInput(1).getOffset() != 0 ||
+				!leftover(u.getOutput())) return false;
+		}
+		return true;
+	}
+
+	/** The register results are returned in; the usual conventions pass no argument in it. */
+	private boolean isResultRegister(VariableStorage s) {
+		if (returnStorage == null || !returnStorage.isRegisterStorage()) return false;
+		Register r = s.getRegister(), result = returnStorage.getRegister();
+		if (r == null || result == null || !r.getBaseRegister().equals(result.getBaseRegister())) {
+			return false;
+		}
+		for (FunctionFacts.Param p : params) {
+			if (p.storage != null && p.storage.intersects(s)) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * "mov al,1; ret" returns one byte, but the decompiler shows the whole register, with whatever
+	 * was in its upper part before. That is no input of the function.
+	 */
+	private static boolean onlyLeftover(HighVariable h) {
+		Set<Varnode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (Varnode v : h.getInstances()) {
+			if (v.isInput() && !unread(v, seen)) return false;
+		}
+		return true;
+	}
+
+	/** Nothing but the upper bytes of v is used, and those only next to a new low part. */
+	private static boolean unread(Varnode v, Set<Varnode> seen) {
+		if (!seen.add(v)) return true;
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+			PcodeOp u = it.next();
+			switch (u.getOpcode()) {
+				case PcodeOp.COPY:
+				case PcodeOp.CAST:
+				case PcodeOp.INDIRECT:
+				case PcodeOp.MULTIEQUAL:
+					if (!unread(u.getOutput(), seen)) return false;
+					break;
+				case PcodeOp.SUBPIECE:
+					if (u.getInput(1).getOffset() == 0 || !leftover(u.getOutput())) return false;
+					break;
+				case PcodeOp.INT_RIGHT:
+				case PcodeOp.INT_SRIGHT:
+					if (!shiftedLeftover(u)) return false;
+					break;
+				case PcodeOp.INT_AND:                  // x & 0xffffff00
+					if (!u.getInput(1).isConstant() ||
+						u.getInput(1).getOffset() != upperMask(v.getSize())) return false;
+					break;
+				default:
+					return false;
+			}
 		}
 		return true;
 	}
@@ -559,6 +645,15 @@ final class FunctionFacts {
 		return size == 4 ? FloatDataType.dataType : DoubleDataType.dataType;
 	}
 
+	/** EDX:EAX. Floating point results are returned in ST0, so this is a 64-bit integer. */
+	private boolean isRegisterPair(VariableStorage s) {
+		return ptrSize == 4 && s != null && s.isValid() && s.getVarnodeCount() == 2 &&
+			s.getRegisters() != null && s.getRegisters().size() == 2 &&
+			program.getLanguage().getProcessor().toString().equals("x86") &&
+			s.getRegisters().stream().allMatch(r -> r.getName().equals("EAX") ||
+				r.getName().equals("EDX"));
+	}
+
 	private void prototype(List<PcodeOpAST> ops) {
 		FunctionPrototype proto = hf.getFunctionPrototype();
 		model = proto.getModelName();
@@ -598,14 +693,21 @@ final class FunctionFacts {
 			else {
 				DataType ft = floatFor(returnStorage, returnType.getLength());
 				if (ft != null) share(r, ft, 0.6, "float register");
+				else returnsPair = isRegisterPair(returnStorage) && returnType.getLength() == 8;
 			}
 		}
 		boolean any = false;
-		returnsOnlyConstants = returnsOnlyFlags = returns32 = true;
+		returnsOnlyConstants = returnsOnlyFlags = returnsFlagsOrCalls = returns32 = true;
 		for (PcodeOpAST op : ops) {
 			if (op.getOpcode() != PcodeOp.RETURN || op.getNumInputs() < 2) continue;
 			any = true;
 			returned(op.getInput(1), 0);
+		}
+		if (returnsPair) {
+			for (Group g : groups) {
+				returnsPair &= !g.links.contains(Key.ret(entry)) || g.links.stream().noneMatch(
+					k -> k.kind() == Key.Kind.PARAM && k.addr().equals(entry));
+			}
 		}
 		if (!any) returnsOnlyConstants = returnsOnlyFlags = returns32 = false;
 	}
@@ -614,8 +716,10 @@ final class FunctionFacts {
 	private void returned(Varnode v, int depth) {
 		if (v.isConstant()) {
 			long c = v.getOffset();
+			returnsNumber |= c != 0 && v.getSize() == ptrSize && addressType(v) == null;
 			returns32 &= c >>> 32 == 0;
 			returnsOnlyFlags &= (c & 0xff) <= 1;
+			returnsFlagsOrCalls &= (c & 0xff) <= 1;
 			return;
 		}
 		PcodeOp d = v.getDef();
@@ -642,8 +746,7 @@ final class FunctionFacts {
 			case PcodeOp.INT_AND:                  // x & 0xffffffffffffff00: false
 				returnsOnlyConstants = false;
 				Varnode m = d.getInput(1);
-				long all = v.getSize() >= 8 ? -1L : (1L << v.getSize() * 8) - 1;
-				if (m.isConstant() && m.getOffset() == (all & ~0xffL)) {
+				if (m.isConstant() && m.getOffset() == upperMask(v.getSize())) {
 					returnsLowByte = true;
 					return;
 				}
@@ -654,13 +757,16 @@ final class FunctionFacts {
 		returnsOnlyConstants = false;
 		returns32 &= v.getSize() <= 4;
 		DataType t = v.getHigh() == null ? null : v.getHigh().getDataType();
-		returnsOnlyFlags &= v.getSize() == 1 && t instanceof BooleanDataType;
+		boolean flag = v.getSize() == 1 && t instanceof BooleanDataType;
+		returnsOnlyFlags &= flag;
+		returnsFlagsOrCalls &= flag || op == PcodeOp.CALL;
 	}
 
 	/** The meaningful low part of a returned register; only used if its size turns out right. */
 	private void low(Varnode v, int depth) {
 		if (v.isConstant()) {
 			returnsOnlyFlags &= (v.getOffset() & 0xff) <= 1;
+			returnsFlagsOrCalls &= (v.getOffset() & 0xff) <= 1;
 			return;
 		}
 		value(v, Key.ret(entry), "returned");
@@ -674,8 +780,13 @@ final class FunctionFacts {
 			VariableStorage st = s.getStorage();
 			if (s.isParameter() || s.isGlobal()) continue;
 			if (s.getName().startsWith("in_") && s.getHighVariable() != null &&
-				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET")) {
+				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET") &&
+				!(isResultRegister(st) && onlyLeftover(s.getHighVariable()))) {
 				inconsistent = true;
+			}
+			if (ThreadBlock.isPointerToIt(s, ptrSize) && !s.isTypeLocked()) {
+				usesThreadBlock = true;
+				if (keep) threadBlock.add(s);
 			}
 			if (keep && st.isStackStorage()) frame.add(s);
 			if (!Types.isOpen(s.getDataType())) {

@@ -45,6 +45,8 @@ public final class TypeFixer {
 		public boolean annotate = true;
 		/** std::string and std::vector, from the way their members are used. */
 		public boolean stdTypes = true;
+		/** FS and GS lead to the TEB in Windows programs. */
+		public boolean threadBlock = true;
 		public boolean integerFallback = false;
 		public boolean dryRun = false;
 	}
@@ -53,6 +55,8 @@ public final class TypeFixer {
 		public int functions, failed, inconsistent, rounds;
 		public int params, returns, voids, locals, stack, globals, fallback;
 		public int structures, structureUses, classes, methods, stdTypes;
+		/** Uses of the thread environment block. */
+		public int threadBlock;
 		/** Functions nobody had found, and wrong Function ID names replaced. */
 		public int created, renamed;
 		public int openParams, openReturns, openLocals, openGlobals;
@@ -72,7 +76,7 @@ public final class TypeFixer {
 				functions, rounds, params, returns, voids, locals, stack, globals,
 				fallback > 0 ? " (" + fallback + " by size only)" : "", structures,
 				classes, methods, stdTypes, structureUses, openParams, openReturns,
-				openLocals, openGlobals, (created > 0 ? "; found " + created + " missed functions" : "") +
+				openLocals, openGlobals, (threadBlock > 0 ? "; typed " + threadBlock + " pointers to the thread or process block" : "") + (created > 0 ? "; found " + created + " missed functions" : "") +
 					(renamed > 0 ? "; corrected " + renamed + " Function ID names" : "") + (failed > 0 ? "; " + failed + " did not decompile" : ""),
 				inconsistent > 0 ? "; " + inconsistent + " skipped (unreliable parameters)" : "");
 		}
@@ -107,7 +111,10 @@ public final class TypeFixer {
 		}
 		if (scope.isEmpty()) return;
 		stats.functions = scope.size();
+		boolean windows = cfg.threadBlock && ThreadBlock.applies(program);
+		if (windows) stats.threadBlock += new ThreadBlock(program).improveBlock(cfg.dryRun);
 		refresh(scope);
+		if (windows) typeThreadBlock();
 		for (FunctionFacts f : facts.values()) {
 			if (f.inconsistent) stats.inconsistent++;
 		}
@@ -166,6 +173,28 @@ public final class TypeFixer {
 		countOpen(solver);
 	}
 
+	/** Before anything else, because the known members type the values read from them. */
+	private void typeThreadBlock() throws CancelledException {
+		Set<Address> users = new TreeSet<>();
+		for (FunctionFacts f : facts.values()) if (f.usesThreadBlock) users.add(f.entry);
+		if (users.isEmpty()) return;
+		if (cfg.dryRun) {
+			stats.threadBlock += users.size();
+			return;
+		}
+		DataType teb = new ThreadBlock(program).pointer();
+		for (FunctionFacts ff : decompile(functions(users), true)) {
+			Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+			for (HighSymbol s : ff.threadBlock) {
+				if (update(f, s, s.getName(), s.getDataType(), new Choice(teb, "thread environment block", false))) {
+					stats.threadBlock++;
+				}
+			}
+		}
+		refresh(functions(users));
+		phase("thread environment block, " + users.size() + " functions");
+	}
+
 	/** Reads the RTTI. Returns the set, plus functions found on the way. */
 	private AddressSetView readClasses(AddressSetView set) throws CancelledException {
 		monitor.setMessage("Undefined types: classes");
@@ -199,7 +228,31 @@ public final class TypeFixer {
 	private Classes classes;
 	private Records recovered;
 
+	/** Functions that return numbers such as -1, themselves or by passing on another's result. */
+	private Set<Address> numbers = Set.of();
+
+	private Set<Address> returningNumbers() {
+		Set<Address> out = new HashSet<>();
+		for (FunctionFacts f : facts.values()) if (f.returnsNumber) out.add(f.entry);
+		for (boolean more = !out.isEmpty(); more;) {
+			more = false;
+			for (FunctionFacts f : facts.values()) {
+				if (out.contains(f.entry)) continue;
+				Key own = Key.ret(f.entry);
+				for (FunctionFacts.Group g : f.groups) {
+					if (g.links.contains(own) && g.links.stream().anyMatch(
+						k -> k.kind() == Key.Kind.RETURN && out.contains(k.addr()))) {
+						more |= out.add(f.entry);
+						break;
+					}
+				}
+			}
+		}
+		return out;
+	}
+
 	private Set<Address> structures(TypeSolver solver) throws CancelledException {
+		numbers = returningNumbers();
 		monitor.setMessage("Undefined types: structures");
 		StdTypes std = new StdTypes(program, cfg.stdTypes, cfg.dryRun);
 		Records rec = new Records(program, facts.values(), classes, std, cfg.dryRun, (g, size) -> {
@@ -654,6 +707,7 @@ public final class TypeFixer {
 		SourceType src = f.getSignatureSource();
 		if (src == SourceType.USER_DEFINED && !cfg.userSignatures) return false;
 		boolean param = k.kind() == Key.Kind.PARAM;
+		if (!param && numbers.contains(k.addr())) return false;
 		if (src == SourceType.DEFAULT) {
 			if (param && k.slot() >= ff.params.size()) return false;
 			DataType t = param ? ff.params.get(k.slot()).type : ff.returnType;
@@ -869,6 +923,10 @@ public final class TypeFixer {
 		}
 		Key k = Key.ret(ff.entry);
 		Choice c = choose(k, solver, ff.returnType, solver.returnSize(ff), fallback);
+		// says something about the register only, so other values must not learn from it
+		if (c == null && ff.returnsPair && solver.returnSize(ff) == 8 && solver.conflict(k) == null) {
+			c = new Choice(Types.intType(8, true, dtm), "returned in two registers", false);
+		}
 		// Nobody reads it: a full register of "number" is as likely a narrower value or garbage
 		if (c != null && used == 0 && c.type.getLength() == 8 && !c.bySize &&
 			Types.strip(c.type) instanceof AbstractIntegerDataType && !Types.isNamed(c.type)) {
@@ -1239,6 +1297,7 @@ public final class TypeFixer {
 		for (FunctionFacts ff : facts.values()) {
 			Function f = fm.getFunctionAt(ff.entry);
 			boolean none = f.getSignatureSource() == SourceType.DEFAULT;
+			if (ff.inconsistent) note("SKIPPED", f, "", null, null, "reads registers that are no parameters");
 			for (int i = 0; i < ff.params.size(); i++) {
 				Parameter p = none ? null : f.getParameter(i);
 				DataType t = p != null ? p.getDataType() : ff.params.get(i).type;

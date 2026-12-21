@@ -256,6 +256,12 @@ final class TypeSolver {
 				n.evidence.add(new Evidence(BooleanDataType.dataType, 0.85, "returns 0 or 1"));
 			}
 		}
+		if (f.returnsLowByte && f.returnsFlagsOrCalls && !f.returnsOnlyFlags) {
+			Node n = node(Key.ret(f.entry));
+			if (n != null && n.fixed == null && n.size == 1) {
+				n.evidence.add(new Evidence(BooleanDataType.dataType, 0.6, "returns 0, 1 or a result"));
+			}
+		}
 	}
 
 	// ------------------------------------------------------------------ solving

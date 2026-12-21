@@ -13,6 +13,7 @@ public class UndefTestOptions extends GhidraScript {
 					setAnalysisOption(currentProgram, "PDB MSDIA", v);
 				}
 				case "paramid" -> setAnalysisOption(currentProgram, "Decompiler Parameter ID", v);
+				case "teb" -> setAnalysisOption(currentProgram, "Windows x86 Thread Environment Block (TEB) Analyzer", v);
 				case "fixer" -> setAnalysisOption(currentProgram, "Undefined Type Fixer", v);
 				case "report" -> setAnalysisOption(currentProgram,
 					"Undefined Type Fixer.Report file", v);

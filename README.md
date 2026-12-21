@@ -78,6 +78,19 @@ that made results worse, because it replaces recognized members (`std::string`, 
 placeholders. Not covered: printing class definitions and drawing hierarchy graphs, which the script has off by
 default. If you did run the script first, its structures are kept and used.
 
+## Windows thread and process blocks (FS, GS)
+
+In Windows user mode programs `FS_OFFSET` (x86) and `GS_OFFSET` (x64) become `TEB *`, so that code reading the PEB
+decompiles as `unaff_FS_OFFSET->ProcessEnvironmentBlock->Ldr->InMemoryOrderModuleList`. Ghidra's own TEB analyzer
+only runs on programs built by Visual Studio or Clang, not on those of Delphi, MinGW or Go, nor on shellcode. Where it did run,
+its `void *` to the PEB gets a type. Raw binaries are included if imported with a Windows (or Borland) compiler.
+Kernel drivers and Linux programs are left alone.
+
+The types are also there as archives, for use without the analyzer: `data/typeinfo/win32/windows_teb_32.gdt` and
+`windows_teb_64.gdt` (Data Type Manager > Open File Archive). The layout is that of Windows 10 and 11. The memory and
+initialization order lists of modules lead into the middle of an entry, so they have structures of their own:
+`LDR_ENTRY_FROM_MEMORY_ORDER` and `LDR_ENTRY_FROM_INIT_ORDER`.
+
 ## Options
 
 | Option | Default | |
@@ -94,6 +107,7 @@ default. If you did run the script first, its structures are kept and used.
 | Bookmark constructors and destructors | on | and comments where they were inlined |
 | Recognize std::string and std::vector | on | Microsoft only |
 | Replace vague types set by other analyzers with structures | off | also covers `longlong`, `void *` etc. that Decompiler Parameter ID had set |
+| Type the Windows thread block (FS, GS) | on | |
 | Use integers when nothing is known | off | removes more undefined types, by guessing |
 | Report file | | |
 
@@ -104,15 +118,16 @@ decompiler showed as undefined before are counted.
 
 | | right type | new structure | pointer, other or vague target | wrong | still undefined |
 |---|---|---|---|---|---|
-| x64 C + static CRT | 40% | 16% | 14% | 5% | 24% |
-| x86 C + static CRT | 34% | 6% | 7% | 7% | 45% |
+| x64 C + static CRT | 51% | 16% | 15% | 5% | 12% |
+| x86 C + static CRT | 39% | 6% | 8% | 6% | 41% |
 | x64 C++ application | 41% | 24% | 23% | 5% | 7% |
 | x64 C, Decompiler Parameter ID off | 49% | 18% | 13% | 11% | 10% |
-| x86 C, Decompiler Parameter ID off | 36% | 8% | 12% | 12% | 32% |
+| x86 C, Decompiler Parameter ID off | 39% | 5% | 12% | 12% | 31% |
 | x64 C++ classes sample | 43% | 14% | 16% | 6% | 22% |
-| x86 C++ classes sample | 34% | 6% | 9% | 8% | 43% |
+| x86 C++ classes sample | 39% | 6% | 9% | 6% | 39% |
 
-The rows with Decompiler Parameter ID off were measured before class recovery was added.
+The x64 rows other than the first were measured with earlier versions; the one with Decompiler Parameter ID off
+before class recovery was added.
 
 Recovered methods (constructors, destructors, virtual functions) against the PDB, or for the GCC programs, which
 were stripped first, against their original symbols:
@@ -155,3 +170,6 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 throwaway profile: `-Mode base`, `-Mode truth`, then `-Mode quick`; `python test/score.py <tag>` and
 `test/structs.py <tag>` compare them, `test/methods.py <tag>` scores methods. `test/gcc_methods.py <tag> <elf>` scores a
 stripped GCC program against the unstripped one.
+
+`test/make_gdt.sh` writes the two archives and compares their offsets with live processes. `test/teb.sh` checks how FS and
+GS come out with Ghidra's TEB analyzer off, on, and in raw shellcode.
