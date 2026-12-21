@@ -98,7 +98,8 @@ Functions of the units System and SysUtils that have a name get the types of the
 `PAnsiChar` and so on, which then spread to the code using them. The names have to come from elsewhere, for example from FLIRT
 signatures ([FlirtAnalyzer](https://github.com/jumpeip/FlirtAnalyzer)) or Function ID. A declaration is only used if the number and
 sizes of the parameters agree. Types you set are kept. Since Delphi 2009 `string` is `UnicodeString`, and some functions exist
-with the same code for both kinds of string; those are left alone, because signatures cannot tell which one it is.
+with the same code for both kinds of string; those are left alone, because signatures cannot tell which one it is. Where Function ID names several candidates
+(`FID_conflict:`), only what all their declarations have in common is used, and the name is not changed.
 
 The header of a string constant tells whether it is an `AnsiString` or a `UnicodeString`. A parameter that
 gets such constants takes that type, even if another analyzer had made it an integer or a handle.

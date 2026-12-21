@@ -156,7 +156,10 @@ final class TypeSolver {
 		}
 		Node n = new Node();
 		n.size = size;
-		if (db != null && !Types.isOpen(db) && !(db instanceof VoidDataType)) {
+		// "undefined *" in a signature is no more settled than "undefined4"
+		boolean untyped = Types.isDefaultPointer(db) && k.kind() != Key.Kind.GLOBAL &&
+			program.getFunctionManager().getFunctionAt(k.addr()).getSignatureSource() == SourceType.ANALYSIS;
+		if (db != null && !Types.isOpen(db) && !untyped && !(db instanceof VoidDataType)) {
 			DataType t = Types.normalize(db, dtm);
 			n.fixed = t != null && t.getLength() == size
 					? new Result(t, Types.rank(t), "declared", false)
@@ -384,6 +387,10 @@ final class TypeSolver {
 			if (e == best || e.strength() < s - TIE) continue;
 			DataType j = merge(t, e.type());
 			if (j == null) return new Result(null, 0, best.why() + " vs " + e.why(), true);
+			// two different targets: a pointer to something, and no third opinion can settle that
+			if (Types.isGenericPointer(j) && !Types.isGenericPointer(t) && !Types.isGenericPointer(e.type())) {
+				return new Result(j, Math.min(s, 0.6), best.why() + " vs " + e.why(), false);
+			}
 			t = j;
 		}
 		if (t != best.type() && Types.isGenericPointer(t)) s = Math.min(s, 0.6);

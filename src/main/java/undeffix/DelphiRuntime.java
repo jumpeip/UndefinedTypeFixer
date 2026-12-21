@@ -168,8 +168,7 @@ final class DelphiRuntime {
 		for (int i = named.size() - 1; i >= 0; i--) {
 			Function f = named.get(i);
 			String n = f.getName(true).replace("::", ".");
-			String[] d = table.get(n);
-			if (d != null && unicode && ambiguous(n)) d = null;
+			String[] d = n.startsWith(CONFLICT) ? agreed(f) : declaration(n);
 			if (d == null && !unicode && f.getSymbol().getSource() == SourceType.DEFAULT) {
 				// too short for a signature. The same code gives the length of dynamic arrays, elsewhere in the unit.
 				if (starts(f, LSTR_TO_PCHAR)) d = table.get("System.@LStrToPChar");
@@ -182,6 +181,37 @@ final class DelphiRuntime {
 			if (d != null && !f.isThunk() && set(f, d, dryRun)) done.add(f);
 		}
 		return done;
+	}
+
+	/** Function ID found several functions with this code and took one of their names. */
+	private static final String CONFLICT = "FID_conflict:";
+
+	private String[] declaration(String name) {
+		return unicode && ambiguous(name) ? null : table.get(name);
+	}
+
+	/**
+	 * What the declarations of all the functions have in common that it can be. Function ID lists them in the comment, unless
+	 * there are too many.
+	 */
+	private String[] agreed(Function f) {
+		String c = f.getComment();
+		if (c == null || !c.contains("Multiple Matches")) return null;
+		String[] all = null;
+		boolean first = true;
+		for (String line : c.strip().split("\\s*\n\\s*")) {
+			if (first) {
+				first = false;                     // Library Function - Multiple Matches With ...
+				continue;
+			}
+			if (line.isBlank()) continue;
+			if (line.startsWith("Libraries:") || line.startsWith("Library:")) break;
+			String[] d = declaration(line.strip().replace("::", "."));
+			if (d == null || all != null && d.length != all.length) return null;
+			if (all == null) all = d.clone();
+			for (int i = 1; i < d.length; i++) if (!all[i].equals(d[i])) all[i] = "_";
+		}
+		return all;
 	}
 
 	private static boolean ambiguous(String n) {
