@@ -118,12 +118,12 @@ public final class TypeFixer {
 		boolean windows = cfg.threadBlock && ThreadBlock.applies(program);
 		if (windows) stats.threadBlock += new ThreadBlock(program).improveBlock(cfg.dryRun);
 		if (cfg.delphi && cfg.signatures) {
-			for (Function f : new DelphiRuntime(program).apply(cfg.dryRun)) {
-				stats.library++;
-				note("LIBRARY", f, "", null, null, "declaration of the Delphi runtime library");
-			}
+			DelphiRuntime lib = new DelphiRuntime(program);
+			for (Function f : lib.apply(cfg.dryRun)) library(f);
+			declared = lib.withoutSignature();
 		}
 		refresh(scope);
+		if (!declared.isEmpty() && !cfg.dryRun) declare();
 		if (cfg.signatures && !cfg.dryRun) dropPhantoms();
 		if (windows) typeThreadBlock();
 		for (FunctionFacts f : facts.values()) {
@@ -186,6 +186,50 @@ public final class TypeFixer {
 		if (cfg.locals || cfg.stackFrame) fixLocals(dirty);
 		phase("locals");
 		countOpen(solver);
+	}
+
+	/** Types of library functions that have no signature yet. */
+	private Map<Address, DataType[]> declared = Map.of();
+
+	private final Set<Address> libraryFunctions = new HashSet<>();
+
+	private void library(Function f) {
+		libraryFunctions.add(f.getEntryPoint());
+		stats.library++;
+		note("LIBRARY", f, "", null, null, "declaration of the Delphi runtime library");
+	}
+
+	/** Gives them the parameters that the decompiler found, if those fit the declaration. */
+	private void declare() throws CancelledException {
+		Set<Address> changed = new TreeSet<>();
+		declared.forEach((a, types) -> {
+			FunctionFacts ff = facts.get(a);
+			Function f = program.getFunctionManager().getFunctionAt(a);
+			if (ff == null || f == null || ff.inconsistent || ff.params.size() != types.length) return;
+			List<Parameter> list = new ArrayList<>();
+			try {
+				for (FunctionFacts.Param p : ff.params) {
+					DataType t = types[p.index];
+					if (t != null && t.getLength() != p.size) {
+						if (t.getLength() > p.size || p.size > 4) return;
+						t = null;
+					}
+					if (p.storage == null || p.storage.isBadStorage() || p.storage.isUnassignedStorage()) return;
+					list.add(new ParameterImpl(p.name, t != null ? t : unproven(p), p.storage, program));
+				}
+				String model = modelName(ff.model);
+				f.updateFunction(model, null, list, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.ANALYSIS);
+				if (!VariableUtilities.storageMatches(list, f.getParameters())) {
+					f.updateFunction(model, null, list, FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.ANALYSIS);
+				}
+				changed.add(a);
+				library(f);
+			}
+			catch (InvalidInputException | DuplicateNameException e) {
+				note("FAILED", f, "declaration", null, null, e.getMessage());
+			}
+		});
+		if (!changed.isEmpty()) refresh(functions(affected(changed)));
 	}
 
 	/** Signatures from other analyzers that count "push ecx" as a parameter. */
@@ -861,6 +905,20 @@ public final class TypeFixer {
 			src == SourceType.ANALYSIS;
 	}
 
+	/** Parameters that get string constants, all of the same kind. */
+	private final Map<Key, DataType> texts = new HashMap<>();
+
+	/**
+	 * String constants are passed where another analyzer has put a number or a handle: that was wrong. Pointers to
+	 * characters or to anything (void *) may be meant so.
+	 */
+	private DataType disproved(Key k, DataType old, SourceType src, Function f) {
+		DataType t = src != SourceType.ANALYSIS || libraryFunctions.contains(f.getEntryPoint()) ? null : texts.get(k);
+		if (t == null || old.getLength() != t.getLength() || Types.isOpen(old)) return null;
+		if (old instanceof AbstractIntegerDataType) return t;
+		return old instanceof TypeDef d && d.getName().startsWith("H") && Types.isPointer(d) ? t : null;
+	}
+
 	/** A signature slot that may be written: open, or about to become a record. */
 	private boolean writable(Key k, DataType old, SourceType src) {
 		return Types.isOpen(old) || Types.isDefaultPointer(old) && src != SourceType.USER_DEFINED || records.containsKey(k) && replaceable(k, old, src);
@@ -892,6 +950,15 @@ public final class TypeFixer {
 
 	private Set<Address> commit(TypeSolver solver, boolean fallback) throws CancelledException {
 		Set<Address> changed = new TreeSet<>();
+		texts.clear();
+		Set<Key> mixed = new HashSet<>();
+		for (FunctionFacts ff : facts.values()) {
+			ff.texts.forEach((k, t) -> {
+				DataType old = texts.putIfAbsent(k, t);
+				if (old != null && !old.isEquivalent(t)) mixed.add(k);
+			});
+		}
+		texts.keySet().removeAll(mixed);
 		if (cfg.signatures) {
 			for (FunctionFacts ff : facts.values()) {
 				monitor.checkCancelled();
@@ -1019,7 +1086,7 @@ public final class TypeFixer {
 		if (r != null && !vague) {
 			return new Choice(Types.storable(r.type(), dtm), String.format("%.2f %s", r.strength(), r.why()), false);
 		}
-		if (shown != null && !Types.isOpen(shown) && shown.getLength() == size) {
+		if (shown != null && !Types.isOpen(shown) && !Types.isHandlerRecord(shown) && shown.getLength() == size) {
 			return new Choice(Types.storable(shown, dtm), "decompiler", false);
 		}
 		if (fallback && !conflict && !Types.isUndefinedPointer(shown) &&
@@ -1068,6 +1135,11 @@ public final class TypeFixer {
 		return c;
 	}
 
+	/** The type the decompiler shows for a parameter nothing else is known about. */
+	private static DataType unproven(FunctionFacts.Param p) {
+		return Types.isHandlerRecord(p.type) ? Undefined.getUndefinedDataType(p.size) : p.type;
+	}
+
 	/** Function without any signature: commit the decompiler's prototype with better types. */
 	private boolean newSignature(Function f, FunctionFacts ff, TypeSolver solver,
 			boolean fallback) throws InvalidInputException, DuplicateNameException {
@@ -1093,7 +1165,7 @@ public final class TypeFixer {
 			if (i == none) continue;
 			FunctionFacts.Param p = ff.params.get(i);
 			Choice c = types.get(i);
-			DataType dt = c != null ? c.type : p.type;
+			DataType dt = c != null ? c.type : unproven(p);
 			list.add(new ParameterImpl(p.name, dt, p.storage, program));
 			if (c != null) fixed(Key.param(ff.entry, i), f, p.name, p.type, c);
 		}
@@ -1143,9 +1215,11 @@ public final class TypeFixer {
 		for (int i = 0; i < ps.length; i++) {
 			DataType old = ps[i].getDataType();
 			Key k = Key.param(ff.entry, i);
-			if (ps[i].isAutoParameter() || !writable(k, old, src)) continue;
+			DataType text = disproved(k, old, src, f);
+			if (ps[i].isAutoParameter() || text == null && !writable(k, old, src)) continue;
 			DataType shown = i < ff.params.size() ? ff.params.get(i).type : null;
-			Choice c = choose(k, solver, shown, ps[i].getLength(), fallback);
+			Choice c = text != null ? new Choice(text, "gets string constants", false)
+					: choose(k, solver, shown, ps[i].getLength(), fallback);
 			if (c == null || c.type.isEquivalent(old)) continue;
 			fixed(k, f, ps[i].getName(), old, c);
 			if (!cfg.dryRun) {

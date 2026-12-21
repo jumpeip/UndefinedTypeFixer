@@ -96,7 +96,11 @@ initialization order lists of modules lead into the middle of an entry, so they 
 Functions of the units System and SysUtils that have a name get the types of their declaration: `AnsiString`, `WideString`,
 `PAnsiChar` and so on, which then spread to the code using them. The names have to come from elsewhere, for example from FLIRT
 signatures ([FlirtAnalyzer](https://github.com/jumpeip/FlirtAnalyzer)) or Function ID. A declaration is only used if the number and
-sizes of the parameters agree. Types you set are kept.
+sizes of the parameters agree. Types you set are kept. Since Delphi 2009 `string` is `UnicodeString`, and some functions exist
+with the same code for both kinds of string; those are left alone, because signatures cannot tell which one it is.
+
+In 32-bit programs the header of a string constant tells whether it is an `AnsiString` or a `UnicodeString`. A parameter that
+gets such constants takes that type, even if another analyzer had made it an integer or a handle.
 
 ## Parameters that are none
 
@@ -189,3 +193,4 @@ stripped GCC program against the unstripped one.
 
 `test/make_gdt.sh` writes the two archives and compares their offsets with live processes. `test/teb.sh` checks how FS and
 GS come out with Ghidra's TEB analyzer off, on, and in raw shellcode.
+`test/scripts/UndefTestStrings.java` compares the parameters of a Delphi program with the string constants passed to them.

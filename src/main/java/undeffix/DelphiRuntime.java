@@ -2,9 +2,10 @@ package undeffix;
 
 import java.util.*;
 
+import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
-import ghidra.program.model.mem.MemoryAccessException;
+import ghidra.program.model.mem.*;
 import ghidra.program.model.symbol.*;
 
 /**
@@ -18,7 +19,7 @@ final class DelphiRuntime {
 	/**
 	 * unit.name result parameters. S String (AnsiString before Delphi 2009), A AnsiString, W WideString, C PAnsiChar,
 	 * X PWideChar, P Pointer, I Integer, D Cardinal, H THandle, w Word, b Byte, c AnsiChar, B Boolean, L LongBool,
-	 * d Double; + after a type: a pointer to it (var, out and string results), v no result, _ do not touch.
+	 * d Double, z PChar (the Unicode one since Delphi 2009); + after a type: a pointer to it (var, out and string results), v no result, _ do not touch.
 	 */
 	private static final String DECLARATIONS = """
 		System.@LStrClr _ A+|System.@LStrArrayClr _ A+ I|System.@LStrAsg _ A+ A|System.@LStrLAsg _ A+ A
@@ -27,16 +28,16 @@ final class DelphiRuntime {
 		System.@LStrFromArray _ A+ C I|System.@LStrFromWStr _ A+ W|System.@LStrLen I A|System.@LStrCat _ A+ A
 		System.@LStrCat3 _ A+ A A|System.@LStrCmp _ A A|System.@LStrAddRef _ A|System.@LStrToPChar C A
 		System.@LStrCopy _ A I I A+|System.@LStrDelete _ A+ I I|System.@LStrInsert _ A A+ I|System.@LStrPos I A A
-		System.@LStrSetLength _ A+ I|System.InternalUniqueString A A+|System.UniqueString _ A+|System.@WriteLString _ _ A I
+		System.@LStrSetLength _ A+ I|System.InternalUniqueString A A+|System.UniqueString _ S+|System.@WriteLString _ _ A I
 		System.@NewWideString W I|System.@WStrClr _ W+|System.@WStrArrayClr _ W+ I|System.@WStrAsg _ W+ W
 		System.@WStrFromPCharLen _ W+ C I|System.@WStrFromPWCharLen _ W+ X I|System.@WStrFromPWChar _ W+ X
 		System.@WStrFromLStr _ W+ A|System.@WStrToPWChar X W|System.@WStrLen I W|System.@WStrCmp _ W W
 		System.@WStrCopy _ W I I W+|System.@WStrSetLength _ W+ I|System.@WStrCat _ W+ W|System.@WStrCat3 _ W+ W W
-		System.Move _ P P I|System.@FillChar _ P I c|System.ParamCount I|System.ParamStr _ I A+|System.GetParamStr C C A+
+		System.Move _ P P I|System.@FillChar _ P I c|System.ParamCount I|System.ParamStr _ I S+|System.GetParamStr z z S+
 		System.@GetMem P I|System.@FreeMem _ P|System.@ReallocMem _ P+ I|System.SysGetMem P I|System.SysFreeMem I P
-		System.SysReallocMem P P I|System.LoadResString _ P A+|System.UTF8Encode _ W A+|System.UTF8Decode _ A W+
-		System.AnsiToUtf8 _ A A+|System.Utf8ToAnsi _ A A+|System.UnicodeToUtf8 D C D X D|System.Utf8ToUnicode D X D C D
-		System.FindHInstance H P|System.LoadResourceModule H C|System.ToLongPath C C|System.@RunError _ b|System.@ValLong I A I+
+		System.SysReallocMem P P I|System.LoadResString _ P S+|System.UTF8Encode _ _ A+|System.UTF8Decode _ A W+
+		System.AnsiToUtf8 _ S A+|System.Utf8ToAnsi _ A S+|System.UnicodeToUtf8 D C D X D|System.Utf8ToUnicode D X D C D
+		System.FindHInstance H P|System.LoadResourceModule H z|System.ToLongPath z z|System.@RunError _ b|System.@ValLong I S I+
 		SysUtils.UpperCase _ S S+|SysUtils.LowerCase _ S S+|SysUtils.AnsiUpperCase _ S S+|SysUtils.AnsiLowerCase _ S S+
 		SysUtils.CompareStr I S S|SysUtils.CompareText I S S|SysUtils.SameText B S S|SysUtils.AnsiCompareStr I S S
 		SysUtils.AnsiCompareText I S S|SysUtils.AnsiSameText B S S|SysUtils.AnsiSameStr B S S|SysUtils.CompareMem B P P I
@@ -65,7 +66,24 @@ final class DelphiRuntime {
 		SysUtils.AnsiStrPos C C C|SysUtils.AnsiStrScan C C c|SysUtils.LCIDToCodePage D D|SysUtils.Win32Check L L
 		SysUtils.DateTimeToString _ S+ S d|SysUtils.IsLeapYear B w|SysUtils.ScanBlanks _ S I+|SysUtils.ScanNumber B S I+ w+ b+
 		SysUtils.ScanString B S I+ S|SysUtils.ScanChar B S I+ c|SysUtils.GetDateOrder b S|SysUtils.ScanToNumber _ S I+
+		System.@UStrClr _ U+|System.@UStrArrayClr _ U+ I|System.@UStrAddRef _ U|System.@UStrAsg _ U+ U|System.@UStrLAsg _ U+ U
+		System.@NewUnicodeString U I|System.@UStrFromPWCharLen _ U+ X I|System.@UStrFromPCharLen _ U+ C I
+		System.@UStrFromPWChar _ U+ X|System.@UStrFromPChar _ U+ C|System.@UStrFromWChar _ U+ _|System.@UStrFromChar _ U+ c
+		System.@UStrFromWArray _ U+ X I|System.@UStrFromArray _ U+ C I|System.@UStrFromLStr _ U+ A|System.@UStrFromWStr _ U+ W
+		System.@UStrToPWChar X U|System.@UStrLen I U|System.@UStrCat _ U+ U|System.@UStrCat3 _ U+ U U|System.@UStrCmp _ U U
+		System.@UStrEqual _ U U|System.@UStrCopy _ U I I U+|System.@UStrDelete _ U+ I I|System.@UStrInsert _ U U+ I
+		System.@UStrPos I U U|System.@UStrSetLength _ U+ I|System.@WStrFromUStr _ W+ U|System.InternalUniqueStringU U U+
+		System.InternalUniqueStringA A A+|System.UniqueStringU _ U+|System.UniqueStringA _ A+|System.@WriteUString _ _ U I
+		System.@WriteBytes _ _ P I|System.@PCharLen I C|System.@PWCharLen I X
 		""";
+
+	/** Since Delphi 2009 the same code exists for both kinds of string, and signatures cannot tell which one it is. */
+	private static final Set<String> TWINS = Set.of("Clr", "ArrayClr", "AddRef", "Asg", "LAsg", "Len", "ToPChar", "ToPWChar");
+	/** Since then these come in two versions, for PAnsiChar and PWideChar. */
+	private static final Set<String> OVERLOADED = Set.of("StrLen", "StrEnd", "StrMove", "StrCopy", "StrLCopy", "StrECopy",
+		"StrPCopy", "StrPLCopy", "StrCat", "StrLCat", "StrComp", "StrIComp", "StrLComp", "StrLIComp", "StrScan", "StrRScan",
+		"StrPos", "StrUpper", "StrLower", "StrPas", "StrAlloc", "StrNew", "StrDispose", "StrBufSize", "TextToFloat",
+		"StrByteType", "StrCharLength", "AnsiStrPos", "AnsiStrScan");
 
 	private static final byte[] LSTR_LEN = { (byte) 0x85, (byte) 0xc0, 0x74, 3, (byte) 0x8b, 0x40, (byte) 0xfc, (byte) 0xc3 };
 	private static final byte[] LSTR_TO_PCHAR = { (byte) 0x85, (byte) 0xc0, 0x74, 2, (byte) 0xc3, 0, (byte) 0xb8 };
@@ -80,6 +98,46 @@ final class DelphiRuntime {
 		this.dtm = program.getDataTypeManager();
 	}
 
+	static boolean isDelphi(Program p) {
+		return p.getDefaultPointerSize() == 4 && p.getCompilerSpec().getCompilerSpecID().getIdAsString().equals("borlanddelphi");
+	}
+
+	/**
+	 * Type of the string constant at a, null if there is none. In front of the characters are their number and a reference
+	 * count of -1, since Delphi 2009 also the size of a character and the code page.
+	 */
+	static DataType constantType(Program p, Address a) {
+		if (!isDelphi(p) || a.getOffset() % 4 != 0) return null;
+		try {
+			Memory m = p.getMemory();
+			if (m.getInt(a.subtract(8), false) != -1) return null;
+			int n = m.getInt(a.subtract(4), false), size = m.getShort(a.subtract(10), false);
+			boolean wide = size == 2 && m.getShort(a.subtract(12), false) == 1200;
+			if (n <= 0 || n > 0x100000 || (wide ? m.getShort(a.add(2L * n), false) : m.getByte(a.add(n))) != 0) return null;
+			for (int i = 0; i < Math.min(n, 64); i++) {
+				if ((wide ? m.getShort(a.add(2L * i), false) : m.getByte(a.add(i))) == 0) return null;
+			}
+			return new DelphiRuntime(p).type(wide ? "U" : "A");
+		}
+		catch (MemoryAccessException | AddressOutOfBoundsException e) {
+			return null;
+		}
+	}
+
+	private final Map<Function, String[]> found = new LinkedHashMap<>();
+
+	/** Declarations for functions that have no signature at all yet: type by parameter number, null where unknown. */
+	Map<Address, DataType[]> withoutSignature() {
+		Map<Address, DataType[]> out = new LinkedHashMap<>();
+		found.forEach((f, d) -> {
+			if (f.getSignatureSource() != SourceType.DEFAULT) return;
+			DataType[] t = new DataType[d.length - 2];
+			for (int i = 0; i < t.length; i++) t[i] = type(d[i + 2]);
+			out.put(f.getEntryPoint(), t);
+		});
+		return out;
+	}
+
 	/** Functions with types taken from their declaration. */
 	Set<Function> apply(boolean dryRun) {
 		Set<Function> done = new LinkedHashSet<>();
@@ -89,7 +147,7 @@ final class DelphiRuntime {
 		for (Function f : fm.getFunctions(true)) {
 			String n = f.getName(true).replace("::", ".");
 			if (n.startsWith("System.@")) system++;
-			unicode |= n.startsWith("System.@UStr");
+			unicode |= n.startsWith("System.@UStr") || n.equals("System.@NewUnicodeString") || n.equals("System.@WriteUString");
 			named.add(f);
 		}
 		if (system < 5) return done;               // not Delphi, or nobody has named its library
@@ -102,7 +160,8 @@ final class DelphiRuntime {
 			Function f = named.get(i);
 			String n = f.getName(true).replace("::", ".");
 			String[] d = table.get(n);
-			if (d == null && f.getSymbol().getSource() == SourceType.DEFAULT) {
+			if (d != null && unicode && ambiguous(n)) d = null;
+			if (d == null && !unicode && f.getSymbol().getSource() == SourceType.DEFAULT) {
 				// too short for a signature. The same code gives the length of dynamic arrays, elsewhere in the unit.
 				if (starts(f, LSTR_TO_PCHAR)) d = table.get("System.@LStrToPChar");
 				else if (starts(f, LSTR_LEN) && next != null && next.getName(true).replace("::", ".").equals("System.@LStrCat")) {
@@ -110,9 +169,15 @@ final class DelphiRuntime {
 				}
 			}
 			next = f;
+			if (d != null && !f.isThunk()) found.put(f, d);
 			if (d != null && !f.isThunk() && set(f, d, dryRun)) done.add(f);
 		}
 		return done;
+	}
+
+	private static boolean ambiguous(String n) {
+		if (n.startsWith("System.@LStr") || n.startsWith("System.@UStr")) return TWINS.contains(n.substring(12));
+		return n.startsWith("SysUtils.") && OVERLOADED.contains(n.substring(9));
 	}
 
 	private boolean starts(Function f, byte[] code) {
@@ -166,6 +231,7 @@ final class DelphiRuntime {
 			case "A" -> named("AnsiString", pointer(CharDataType.dataType));
 			case "U" -> named("UnicodeString", pointer(WideChar16DataType.dataType));
 			case "W" -> named("WideString", pointer(WideChar16DataType.dataType));
+			case "z" -> type(unicode ? "X" : "C");
 			case "C" -> pointer(CharDataType.dataType);
 			case "X" -> pointer(WideChar16DataType.dataType);
 			case "P" -> pointer(VoidDataType.dataType);

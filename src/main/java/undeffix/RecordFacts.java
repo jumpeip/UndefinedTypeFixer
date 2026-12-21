@@ -112,6 +112,7 @@ final class RecordFacts {
 
 	/** Structure behind a pointer type, unless it is an empty placeholder. */
 	static DataType known(DataType t) {
+		if (Types.isHandlerRecord(t)) return null;
 		if (!(Types.strip(t) instanceof Pointer p)) return null;
 		DataType s = Types.strip(p.getDataType());
 		return s instanceof Composite c && !c.isNotYetDefined() && c.getLength() > 1 ? s : null;

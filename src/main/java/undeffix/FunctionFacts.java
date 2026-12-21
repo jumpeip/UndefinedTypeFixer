@@ -79,6 +79,8 @@ final class FunctionFacts {
 	final List<HighSymbol> frame = new ArrayList<>();
 	/** Evidence this function gives about values it shares with others. */
 	final Map<Key, List<Evidence>> shared = new LinkedHashMap<>();
+	/** Parameters that get a Delphi string constant here. */
+	final Map<Key, DataType> texts = new HashMap<>(0);
 	/** Functions called directly (thunks resolved). */
 	final Set<Address> callees = new HashSet<>();
 	/** Largest size in which a call result is really used, by callee. */
@@ -664,6 +666,8 @@ final class FunctionFacts {
 		callees.add(callee);
 		for (int i = 1; i < op.getNumInputs(); i++) {
 			value(op.getInput(i), Key.param(callee, i - 1), "passed");
+			DataType at = DelphiRuntime.isDelphi(program) ? addressType(op.getInput(i)) : null;
+			if (at instanceof TypeDef) texts.put(Key.param(callee, i - 1), at);
 		}
 		Varnode out = op.getOutput();
 		if (out != null) {

@@ -36,6 +36,18 @@ final class Types {
 		return ptr && dt != null && !(dt instanceof DefaultDataType) && Undefined.isUndefined(dt);
 	}
 
+	/**
+	 * Exception registration, or a pointer to it. It lies on the stack between other variables, whose addresses are easily
+	 * taken for its own, so it must not be used to type anything else.
+	 */
+	static boolean isHandlerRecord(DataType dt) {
+		dt = strip(dt);
+		while (dt instanceof Pointer || dt instanceof Array) {
+			dt = strip(dt instanceof Pointer p ? p.getDataType() : ((Array) dt).getDataType());
+		}
+		return dt instanceof Structure && dt.getName().replaceFirst("^_", "").startsWith("EXCEPTION_REGISTRATION_RECORD");
+	}
+
 	/** "undefined *", or "code *" when it comes from the decompiler. */
 	static boolean isDefaultPointer(DataType dt) {
 		return dt instanceof Pointer p && (p.getDataType() == null || p.getDataType() instanceof DefaultDataType);
@@ -151,7 +163,7 @@ final class Types {
 	 * arrays and string data become pointers to their element. Returns null when unusable.
 	 */
 	static DataType normalize(DataType dt, DataTypeManager dtm) {
-		if (dt == null || dt instanceof Dynamic || dt instanceof FactoryDataType) return null;
+		if (dt == null || dt instanceof Dynamic || dt instanceof FactoryDataType || isHandlerRecord(dt)) return null;
 		if (dt instanceof Pointer p) {
 			DataType t = p.getDataType();
 			DataType e = element(t);
@@ -180,6 +192,8 @@ final class Types {
 	/** Pointer type for the address of something already laid down in the listing, else null. */
 	static DataType typeOfAddress(Program program, Address a, int ptrSize) {
 		DataTypeManager dtm = program.getDataTypeManager();
+		DataType text = DelphiRuntime.constantType(program, a);
+		if (text != null) return text;
 		if (program.getFunctionManager().getFunctionAt(a) != null) {
 			return voidPointer(ptrSize, dtm);
 		}
