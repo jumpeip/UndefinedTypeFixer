@@ -58,6 +58,8 @@ final class FunctionFacts {
 		DataType type;
 		HighSymbol symbol;                         // only when symbols are kept
 		HighVariable high;                         // likewise
+		DataType vector;                           // likewise; see Vectors
+		boolean overwritten;                       // an input only in the decompiler's view
 		Group group;
 		final Set<Group> addressIn = new LinkedHashSet<>(); // pointer values holding its address
 		final Set<Key> addressTo = new LinkedHashSet<>();   // parameters receiving its address
@@ -666,7 +668,7 @@ final class FunctionFacts {
 		callees.add(callee);
 		for (int i = 1; i < op.getNumInputs(); i++) {
 			value(op.getInput(i), Key.param(callee, i - 1), "passed");
-			DataType at = DelphiRuntime.isDelphi(program) ? addressType(op.getInput(i)) : null;
+			DataType at = DelphiRuntime.mayHaveStrings(program) ? addressType(op.getInput(i)) : null;
 			if (at instanceof TypeDef) texts.put(Key.param(callee, i - 1), at);
 		}
 		Varnode out = op.getOutput();
@@ -932,7 +934,7 @@ final class FunctionFacts {
 			if (s.getName().startsWith("in_") && s.getHighVariable() != null &&
 				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET") &&
 				!(isResultRegister(st) && onlyLeftover(s.getHighVariable())) &&
-				!s.getName().equals("in_XCR0") &&
+				!s.getName().equals("in_XCR0") && !Vectors.onlyOverwritten(program, s.getHighVariable()) &&
 				!(isEcx(st) && !passedOn(s.getHighVariable()) && reservesSpace())) {
 				inconsistent = true;
 			}
@@ -959,6 +961,8 @@ final class FunctionFacts {
 			if (keep) {
 				l.symbol = s;
 				l.high = h;
+				l.vector = Vectors.type(program, h);
+				l.overwritten = l.vector != null && Vectors.onlyOverwritten(program, h);
 			}
 			if (open(h) && h.getSize() == s.getSize()) l.group = group(h);
 			locals.add(l);

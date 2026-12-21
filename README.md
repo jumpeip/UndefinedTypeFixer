@@ -99,8 +99,15 @@ signatures ([FlirtAnalyzer](https://github.com/jumpeip/FlirtAnalyzer)) or Functi
 sizes of the parameters agree. Types you set are kept. Since Delphi 2009 `string` is `UnicodeString`, and some functions exist
 with the same code for both kinds of string; those are left alone, because signatures cannot tell which one it is.
 
-In 32-bit programs the header of a string constant tells whether it is an `AnsiString` or a `UnicodeString`. A parameter that
+The header of a string constant tells whether it is an `AnsiString` or a `UnicodeString`. A parameter that
 gets such constants takes that type, even if another analyzer had made it an integer or a handle.
+
+## Vector registers
+
+Values in SSE registers that only integer vector instructions (`MOVDQA`, `LDDQU`, `PCMPEQB`, ...) work on become `__m128i`, or
+`byte[16]` if single bytes are used as well. Floating point vectors stay undefined, and so do values that are only moved by
+`MOVUPS` or `MOVAPS`, which compilers use for any kind of data. Ghidra lets `LDDQU` read the register it loads, which made that register look
+like a parameter; it is now ignored as one, but the decompiled code still shows it as an argument.
 
 ## Parameters that are none
 

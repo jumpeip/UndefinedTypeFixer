@@ -102,17 +102,26 @@ final class DelphiRuntime {
 		return p.getDefaultPointerSize() == 4 && p.getCompilerSpec().getCompilerSpecID().getIdAsString().equals("borlanddelphi");
 	}
 
+	/** Can there be Delphi string constants? 64-bit programs do not say what they were made with. */
+	static boolean mayHaveStrings(Program p) {
+		return isDelphi(p) || p.getDefaultPointerSize() == 8 && String.valueOf(p.getExecutableFormat()).contains("(PE)") &&
+			p.getLanguage().getProcessor().toString().equals("x86");
+	}
+
 	/**
 	 * Type of the string constant at a, null if there is none. In front of the characters are their number and a reference
 	 * count of -1, since Delphi 2009 also the size of a character and the code page.
 	 */
 	static DataType constantType(Program p, Address a) {
-		if (!isDelphi(p) || a.getOffset() % 4 != 0) return null;
+		if (!mayHaveStrings(p) || a.getOffset() % 4 != 0) return null;
 		try {
 			Memory m = p.getMemory();
 			if (m.getInt(a.subtract(8), false) != -1) return null;
 			int n = m.getInt(a.subtract(4), false), size = m.getShort(a.subtract(10), false);
 			boolean wide = size == 2 && m.getShort(a.subtract(12), false) == 1200;
+			int page = m.getShort(a.subtract(12), false) & 0xffff;
+			if (!isDelphi(p) && !wide && (size != 1 || page != 0 && page != 65001 && page != 65535 && page != 20127 &&
+				(page < 1250 || page > 1258) && (page < 874 || page > 950))) return null;
 			if (n <= 0 || n > 0x100000 || (wide ? m.getShort(a.add(2L * n), false) : m.getByte(a.add(n))) != 0) return null;
 			for (int i = 0; i < Math.min(n, 64); i++) {
 				if ((wide ? m.getShort(a.add(2L * i), false) : m.getByte(a.add(i))) == 0) return null;

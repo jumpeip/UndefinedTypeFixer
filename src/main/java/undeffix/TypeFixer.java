@@ -1370,6 +1370,15 @@ public final class TypeFixer {
 			localObjects(f, ff, done);
 			for (Iterator<FunctionFacts.Local> it = ff.locals.iterator(); it.hasNext();) {
 				FunctionFacts.Local l = it.next();
+				if (l.vector != null && (l.overwritten || !l.name.startsWith("in_"))) {
+					String n = l.overwritten ? l.name.replaceFirst("^in_XMM", "xmm") : l.name;
+					if (update(f, l.symbol, n, l.type, new Choice(l.vector, "integer vector instructions", false))) {
+						stats.locals++;
+						done.add(l.symbol);
+						it.remove();
+					}
+					continue;
+				}
 				if (l.name.startsWith("in_") || l.name.startsWith("unaff_") ||
 					l.name.startsWith("extraout_")) continue;
 				TypeSolver.Result r = l.group == null ? null : solver.get(l.group, cfg.minStrength);
@@ -1437,7 +1446,7 @@ public final class TypeFixer {
 	private boolean update(Function f, HighSymbol s, String name, DataType old, Choice c) {
 		if (!cfg.dryRun) {
 			try {
-				String n = rename(name, c.type);
+				String n = name.startsWith("xmm") ? name : rename(name, c.type);
 				try {
 					HighFunctionDBUtil.updateDBVariable(s, n, c.type, SourceType.ANALYSIS);
 				}
@@ -1472,7 +1481,8 @@ public final class TypeFixer {
 		if (b instanceof CharDataType) return "c";
 		if (b instanceof FloatDataType) return "f";
 		if (b instanceof AbstractFloatDataType) return "d";
-		if (b instanceof Array || b instanceof Composite) return "a";
+		if (b instanceof Array x) return "a" + prefix(x.getDataType());
+		if (b instanceof Composite) return "a";
 		if (b instanceof AbstractIntegerDataType i) {
 			if (!i.isSigned()) return "u";
 			return i.getLength() == 8 ? "l" : i.getLength() == 2 ? "s" : "i";
