@@ -1,5 +1,6 @@
 package undeffix;
 
+import java.util.Iterator;
 import java.util.Map;
 
 import ghidra.app.util.datatype.microsoft.ThreadEnvironmentBlock;
@@ -7,7 +8,7 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.*;
-import ghidra.program.model.pcode.HighSymbol;
+import ghidra.program.model.pcode.*;
 
 /**
  * FS (x86) or GS (x64) leads to the thread environment block in Windows user mode. Ghidra's own analyzer sets that up
@@ -49,6 +50,42 @@ final class ThreadBlock {
 	}
 
 	static boolean isPointerToIt(HighSymbol s, int ptrSize) {
+		return isBase(s, ptrSize) && s.getHighVariable() != null && fixedOffsets(s.getHighVariable());
+	}
+
+	/**
+	 * Members of the block are at fixed offsets. Go adds one that is only known at run time, to find its own data in a
+	 * thread local slot; as a pointer to a structure that would read as nonsense.
+	 */
+	private static boolean fixedOffsets(HighVariable h) {
+		for (Varnode v : h.getInstances()) {
+			if (!fixedOffsets(v, 0)) return false;
+		}
+		return true;
+	}
+
+	private static boolean fixedOffsets(Varnode v, int depth) {
+		for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext() && depth < 6;) {
+			PcodeOp u = it.next();
+			switch (u.getOpcode()) {
+				case PcodeOp.COPY:
+				case PcodeOp.CAST:
+					if (!fixedOffsets(u.getOutput(), depth + 1)) return false;
+					break;
+				case PcodeOp.INT_ADD:
+				case PcodeOp.PTRADD:
+				case PcodeOp.PTRSUB:
+					Varnode o = u.getInput(0) == v ? u.getInput(1) : u.getInput(0);
+					if (!o.isConstant()) return false;
+					break;
+				default:
+					break;
+			}
+		}
+		return true;
+	}
+
+	private static boolean isBase(HighSymbol s, int ptrSize) {
 		return s.getName().endsWith(ptrSize == 8 ? "_GS_OFFSET" : "_FS_OFFSET") &&
 			s.getStorage().isRegisterStorage() && s.getSize() == ptrSize;
 	}

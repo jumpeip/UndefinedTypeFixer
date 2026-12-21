@@ -84,7 +84,8 @@ In Windows user mode programs `FS_OFFSET` (x86) and `GS_OFFSET` (x64) become `TE
 decompiles as `unaff_FS_OFFSET->ProcessEnvironmentBlock->Ldr->InMemoryOrderModuleList`. Ghidra's own TEB analyzer
 only runs on programs built by Visual Studio or Clang, not on those of Delphi, MinGW or Go, nor on shellcode. Where it did run,
 its `void *` to the PEB gets a type. Raw binaries are included if imported with a Windows (or Borland) compiler.
-Kernel drivers and Linux programs are left alone.
+Kernel drivers and Linux programs are left alone, and so are functions that use FS or GS with a variable
+offset, as Go does to find its own data.
 
 The types are also there as archives, for use without the analyzer: `data/typeinfo/win32/windows_teb_32.gdt` and
 `windows_teb_64.gdt` (Data Type Manager > Open File Archive). The layout is that of Windows 10 and 11. The memory and

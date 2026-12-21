@@ -1,4 +1,5 @@
-# teb.sh [show]   builds test/src/peb.c and checks how FS and GS come out: Ghidra's TEB analyzer off, on, and as raw shellcode
+# teb.sh   builds test/src/peb.c and checks how FS and GS come out: Ghidra's TEB analyzer off, on, and as raw shellcode.
+# One of the 6 functions uses a variable offset and has to stay untyped, so 5 of 6 is right (fewer are found in raw code)
 cd "$(dirname "$0")/.." || exit 1
 vc="${VC:-C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build}"
 build() {
