@@ -29,11 +29,15 @@ that stayed undefined.
 1. Each function is decompiled. Undefined values that flow into each other are grouped.
 2. Evidence is collected per group, parameter, return and global: types on the other side of a call,
    assignment or comparison, strings and data whose address is passed, use as an address, float
-   registers, constants, and how many bytes of a result callers read.
+   registers, constants, and how many bytes of a result callers read. Where the decompiler keeps the
+   results of several calls in one variable, each result is a value of its own.
 3. Evidence spreads over the whole call graph and loses strength at every step. Contradictions
    leave the value undefined. What one caller passes is never used to type another caller.
 4. Signatures and globals are committed, affected functions are decompiled again (3 rounds at most),
    structures are created, and local variables follow.
+
+A function that only jumps to an imported function, and that Ghidra did not make a thunk of it (seen with
+the C runtime functions of MinGW programs), is made one, so that the declaration of the imported function applies.
 
 Types you set are never changed, nor are properly defined types from other analyzers. A vague type from
 another analyzer (`longlong`, `void *`, `longlong *`) is replaced only when the value is known to be an
@@ -146,7 +150,7 @@ decompiler showed as undefined before are counted.
 | | right type | new structure | pointer, other or vague target | wrong | still undefined |
 |---|---|---|---|---|---|
 | x64 C + static CRT | 52% | 16% | 15% | 4% | 12% |
-| x86 C + static CRT | 39% | 6% | 8% | 5% | 41% |
+| x86 C + static CRT | 40% | 6% | 7% | 5% | 41% |
 | x64 C++ application | 41% | 24% | 23% | 5% | 7% |
 | x64 C, Decompiler Parameter ID off | 49% | 18% | 13% | 11% | 10% |
 | x86 C, Decompiler Parameter ID off | 44% | 5% | 12% | 8% | 31% |
@@ -176,7 +180,8 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 ## Limits
 
 - Classes need RTTI and a virtual function table. Others get plain structures without names.
-- GCC support was tested on x86-64 Linux programs only, not on 32-bit, ARM64, MinGW or Clang ones.
+- GCC support was tested on x86-64 Linux programs and on one small 32-bit and one 64-bit MinGW program, not on
+  32-bit Linux, ARM64 or Clang ones.
 - After functions were found, Ghidra's other analyzers look at them and may refine signatures they had set
   themselves before.
 - "Preview" of a stripped GCC program shows no classes, because they would have to be created first.

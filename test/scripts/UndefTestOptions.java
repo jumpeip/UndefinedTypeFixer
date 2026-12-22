@@ -1,4 +1,4 @@
-// Pre-script: key:value arguments. pdb:false fixer:false report:<file> fallback:true
+// Pre-script: key:value arguments. pdb:false (also DWARF) fixer:false report:<file> fallback:true
 import ghidra.app.script.GhidraScript;
 
 public class UndefTestOptions extends GhidraScript {
@@ -11,6 +11,7 @@ public class UndefTestOptions extends GhidraScript {
 				case "pdb" -> {
 					setAnalysisOption(currentProgram, "PDB Universal", v);
 					setAnalysisOption(currentProgram, "PDB MSDIA", v);
+					setAnalysisOption(currentProgram, "DWARF", v); // debug info of MinGW programs counts as truth too
 				}
 				case "paramid" -> setAnalysisOption(currentProgram, "Decompiler Parameter ID", v);
 				case "teb" -> setAnalysisOption(currentProgram, "Windows x86 Thread Environment Block (TEB) Analyzer", v);

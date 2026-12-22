@@ -67,6 +67,8 @@ final class FunctionFacts {
 
 	final Address entry;
 	final List<Group> groups = new ArrayList<>();
+	/** Groups for the results of particular calls, in variables that hold several. */
+	private final Map<List<Object>, Group> parts = new HashMap<>();
 	final List<Param> params = new ArrayList<>();
 	final List<Local> locals = new ArrayList<>();
 	/** Local pointers of no particular type that nobody has fixed; when symbols are kept. */
@@ -435,6 +437,30 @@ final class FunctionFacts {
 		}
 		HighVariable h = v.getHigh();
 		if (h == null || h.getSize() != v.getSize()) return;
+		List<Function> from = merged(h) ? calledFrom(v, new HashSet<>(), new ArrayList<>(2)) : null;
+		if (from != null && !from.isEmpty() && from.stream().allMatch(f -> declared(f, v.getSize())) &&
+			!(from.size() == 1 && Key.ret(from.get(0).getEntryPoint()).equals(k))) {
+			// The decompiler keeps the results of several calls in one variable, like
+			// p = strchr(s, '.'); n = p ? atoi(p + 1) : 0; with p and n in one. This value is only
+			// what the calls it comes from return, whatever the rest of the variable is.
+			for (Function f : from) share(k, f.getReturnType(), 0.9 * Types.rank(f.getReturnType()), why + " from call");
+			return;
+		}
+		if (from != null && !from.isEmpty() && (open(h) || Types.isPointer(h.getDataType()))) {
+			// Split by the calls the value comes from: the result of one call, where it is passed on
+			// and returned, is one value; the other calls' results in the same variable are others.
+			List<Object> id = new ArrayList<>();
+			id.add(h);
+			for (Varnode c : callResults(v, new HashSet<>(), new ArrayList<>())) id.add(c.getDef().getSeqnum());
+			Group g = parts.computeIfAbsent(id, x -> {
+				Group n = new Group(v.getSize(), false);
+				groups.add(n);
+				for (Function f : from) n.links.add(Key.ret(f.getEntryPoint()));
+				return n;
+			});
+			g.links.add(k);
+			return;
+		}
 		if (open(h)) {
 			group(h).links.add(k);
 			if (Types.isUndefinedPointer(h.getDataType())) {
@@ -444,6 +470,71 @@ final class FunctionFacts {
 		else {
 			Evidence e = typed(h, v);
 			share(k, e.type(), 0.95 * e.strength(), why);
+		}
+	}
+
+	/** f has a declaration (not a guess of an analyzer) that says what it returns, in this size. */
+	private static boolean declared(Function f, int size) {
+		DataType r = f.getReturnType();
+		var src = f.getSignatureSource();
+		return (src == ghidra.program.model.symbol.SourceType.IMPORTED || src == ghidra.program.model.symbol.SourceType.USER_DEFINED) && !Types.isOpen(r) &&
+			r.getLength() == size;
+	}
+
+	/** h holds the results of more than one call. */
+	private static boolean merged(HighVariable h) {
+		int n = 0;
+		for (Varnode i : h.getInstances()) {
+			PcodeOp d = i.getDef();
+			if (d != null && (d.getOpcode() == PcodeOp.CALL || d.getOpcode() == PcodeOp.CALLIND) && ++n > 1) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** The call outputs v comes from (after calledFrom said it comes from nothing else). */
+	private static List<Varnode> callResults(Varnode v, Set<Varnode> seen, List<Varnode> out) {
+		if (!seen.add(v) || v.isConstant() || v.getDef() == null) return out;
+		PcodeOp d = v.getDef();
+		switch (d.getOpcode()) {
+			case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INDIRECT -> callResults(d.getInput(0), seen, out);
+			case PcodeOp.MULTIEQUAL -> {
+				for (int i = 0; i < d.getNumInputs(); i++) callResults(d.getInput(i), seen, out);
+			}
+			case PcodeOp.CALL -> out.add(v);
+			default -> { }
+		}
+		out.sort(Comparator.comparing(x -> x.getDef().getSeqnum()));
+		return out;
+	}
+
+	/** The functions whose results v is, if it is nothing else than those and zero; else null. */
+	private List<Function> calledFrom(Varnode v, Set<Varnode> seen, List<Function> from) {
+		if (!seen.add(v)) return from;
+		if (seen.size() > 32) return null;
+		if (v.isConstant()) return v.getOffset() == 0 ? from : null;
+		PcodeOp d = v.getDef();
+		if (d == null) return null;
+		switch (d.getOpcode()) {
+			case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INDIRECT -> {
+				return calledFrom(d.getInput(0), seen, from);
+			}
+			case PcodeOp.MULTIEQUAL -> {
+				for (int i = 0; i < d.getNumInputs(); i++) {
+					if (calledFrom(d.getInput(i), seen, from) == null) return null;
+				}
+				return from;
+			}
+			case PcodeOp.CALL -> {
+				Function f = callee(d);
+				if (f == null) return null;
+				if (!from.contains(f)) from.add(f);
+				return from;
+			}
+			default -> {
+				return null;
+			}
 		}
 	}
 

@@ -59,6 +59,8 @@ public final class TypeFixer {
 		public int structures, structureUses, classes, methods, stdTypes;
 		/** Library functions typed from their declaration, and parameters that were none. */
 		public int library, phantoms;
+		/** Jumps to an imported function that Ghidra had not made thunks. */
+		public int stubs;
 		/** Uses of the thread environment block. */
 		public int threadBlock;
 		/** Functions nobody had found, and wrong Function ID names replaced. */
@@ -80,7 +82,7 @@ public final class TypeFixer {
 				functions, rounds, params, returns, voids, locals, stack, globals,
 				fallback > 0 ? " (" + fallback + " by size only)" : "", structures,
 				classes, methods, stdTypes, structureUses, openParams, openReturns,
-				openLocals, openGlobals, (library > 0 ? "; typed " + library + " Delphi library functions" : "") + (phantoms > 0 ? "; removed " + phantoms + " parameters that are none" : "") + (threadBlock > 0 ? "; typed " + threadBlock + " pointers to the thread or process block" : "") + (created > 0 ? "; found " + created + " missed functions" : "") +
+				openLocals, openGlobals, (library > 0 ? "; typed " + library + " Delphi library functions" : "") + (phantoms > 0 ? "; removed " + phantoms + " parameters that are none" : "") + (threadBlock > 0 ? "; typed " + threadBlock + " pointers to the thread or process block" : "") + (stubs > 0 ? "; linked " + stubs + " import jumps to their library functions" : "") + (created > 0 ? "; found " + created + " missed functions" : "") +
 					(renamed > 0 ? "; corrected " + renamed + " Function ID names" : "") + (failed > 0 ? "; " + failed + " did not decompile" : ""),
 				inconsistent > 0 ? "; " + inconsistent + " skipped (unreliable parameters)" : "");
 		}
@@ -109,6 +111,7 @@ public final class TypeFixer {
 	// ------------------------------------------------------------------ driver
 	public void run(AddressSetView set) throws CancelledException {
 		set = readClasses(set);
+		if (cfg.signatures && !cfg.dryRun) linkImportJumps(set);
 		List<Function> scope = new ArrayList<>();
 		for (Function f : program.getFunctionManager().getFunctions(set, true)) {
 			if (eligible(f)) scope.add(f);
@@ -977,6 +980,38 @@ public final class TypeFixer {
 			if (!Collections.disjoint(f.callees, changed)) out.add(f.entry);
 		}
 		return out;
+	}
+
+	/**
+	 * A function that is only JMP [__imp_x], where x is an imported function, is a thunk of x.
+	 * Ghidra makes most of these thunks, but not always: in MinGW programs the stubs named after
+	 * the C runtime functions (atoi, strchr, malloc) were left as functions of their own with no
+	 * signature, though the imported functions have their declarations.
+	 */
+	private void linkImportJumps(AddressSetView set) {
+		for (Function f : program.getFunctionManager().getFunctions(set, true)) {
+			if (f.isThunk() || f.isExternal()) continue;
+			SourceType src = f.getSignatureSource();
+			if (src != SourceType.DEFAULT && src != SourceType.ANALYSIS) continue;
+			Instruction i = program.getListing().getInstructionAt(f.getEntryPoint());
+			if (i == null || !i.getFlowType().isJump() || !i.getFlowType().isComputed() ||
+				f.getBody().getNumAddresses() != i.getLength()) continue;
+			Function target = null;
+			int n = 0;
+			for (Reference r : i.getReferencesFrom()) {
+				if (!r.getToAddress().isMemoryAddress()) continue;
+				n++;
+				for (Reference x : program.getReferenceManager().getReferencesFrom(r.getToAddress())) {
+					if (x instanceof ExternalReference e && e.getExternalLocation().getFunction() != null) {
+						target = e.getExternalLocation().getFunction();
+					}
+				}
+			}
+			if (n != 1 || target == null || target.getSignatureSource() == SourceType.DEFAULT) continue;
+			f.setThunkedFunction(target);
+			stats.stubs++;
+			note("THUNK", f, "", null, null, "jumps to the imported " + target.getName(true));
+		}
 	}
 
 	private boolean eligible(Function f) {
