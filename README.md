@@ -106,7 +106,7 @@ with the same code for both kinds of string; those are left alone, because signa
 (`FID_conflict:`), only what all their declarations have in common is used, and the name is not changed.
 
 The header of a string constant tells whether it is an `AnsiString` or a `UnicodeString`. A parameter that
-gets such constants takes that type, even if another analyzer had made it an integer or a handle.
+gets such constants takes that type, even if another analyzer had made it an integer, a handle or `void *`.
 
 ## Vector registers
 
@@ -197,6 +197,8 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 - Functions that read registers which are neither parameters nor set are skipped, because their
   parameter list is unreliable. In Go programs with an unrecognized runtime that is most functions.
 - Stack frame variables the decompiler never shows (saved registers, spills) stay undefined.
+- Not a limit of this extension: on a large 64-bit Delphi 12 program (14 MB), Ghidra's own "Create Address Tables"
+  analyzer ran out of memory even with 10 GB of heap. Turning that analyzer off let analysis finish.
 
 ## Tests
 
