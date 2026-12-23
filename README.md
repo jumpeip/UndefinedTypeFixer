@@ -197,6 +197,8 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 - Functions that read registers which are neither parameters nor set are skipped, because their
   parameter list is unreliable. In Go programs with an unrecognized runtime that is most functions.
 - Stack frame variables the decompiler never shows (saved registers, spills) stay undefined.
+- Arguments to functions that never return (panics, aborts) are not used as evidence: callers often pass whatever the
+  registers hold, as Go's bounds-check panics do. Values only passed there stay undefined.
 - Not a limit of this extension: on a large 64-bit Delphi 12 program (14 MB), Ghidra's own "Create Address Tables"
   analyzer ran out of memory even with 10 GB of heap. Turning that analyzer off let analysis finish.
 

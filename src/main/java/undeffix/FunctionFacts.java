@@ -757,8 +757,11 @@ final class FunctionFacts {
 		if (f == null) return;
 		Address callee = f.getEntryPoint();
 		callees.add(callee);
+		// A call that never returns is a panic or abort: callers pass whatever the registers hold (Go's
+		// runtime.panicBounds), so the arguments tell nothing about either side.
+		boolean junk = f.hasNoReturn();
 		for (int i = 1; i < op.getNumInputs(); i++) {
-			value(op.getInput(i), Key.param(callee, i - 1), "passed");
+			if (!junk) value(op.getInput(i), Key.param(callee, i - 1), "passed");
 			DataType at = DelphiRuntime.mayHaveStrings(program) ? addressType(op.getInput(i)) : null;
 			if (at instanceof TypeDef) texts.put(Key.param(callee, i - 1), at);
 		}
@@ -854,6 +857,23 @@ final class FunctionFacts {
 			}
 		}
 		return false;
+	}
+
+	/** A register read only to be passed to calls that never return: whatever it holds, the caller does not take it. */
+	private boolean onlyToNoReturn(HighVariable h) {
+		if (h == null) return false;
+		boolean any = false;
+		for (Varnode v : h.getInstances()) {
+			for (Iterator<PcodeOp> it = v.getDescendants(); it.hasNext();) {
+				PcodeOp u = it.next();
+				if (u.getOpcode() != PcodeOp.CALL || u.getInput(0) == v) return false;
+				Function f = program.getFunctionManager().getFunctionAt(u.getInput(0).getAddress());
+				if (f != null && f.isThunk()) f = f.getThunkedFunction(true);
+				if (f == null || !f.hasNoReturn()) return false;
+				any = true;
+			}
+		}
+		return any;
 	}
 
 	private static Varnode incoming(HighVariable h) {
@@ -1026,7 +1046,8 @@ final class FunctionFacts {
 				st.isRegisterStorage() && !s.getName().endsWith("S_OFFSET") &&
 				!(isResultRegister(st) && onlyLeftover(s.getHighVariable())) &&
 				!s.getName().equals("in_XCR0") && !Vectors.onlyOverwritten(program, s.getHighVariable()) &&
-				!(isEcx(st) && !passedOn(s.getHighVariable()) && reservesSpace())) {
+				!(isEcx(st) && !passedOn(s.getHighVariable()) && reservesSpace()) &&
+				!onlyToNoReturn(s.getHighVariable())) {
 				inconsistent = true;
 			}
 			if (ThreadBlock.isPointerToIt(s, ptrSize) && !s.isTypeLocked()) {
