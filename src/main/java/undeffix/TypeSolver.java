@@ -334,7 +334,8 @@ final class TypeSolver {
 	}
 
 	private static boolean isRecordPointer(DataType dt) {
-		if (Types.isNamed(dt) || !(dt instanceof Pointer p)) return false;
+		// HWND, HKEY and the like are typedefs of such pointers: one caller's handle is no better a guess
+		if (!(Types.strip(dt) instanceof Pointer p)) return false;
 		DataType t = Types.strip(p.getDataType());
 		return t instanceof Composite || t instanceof Pointer;
 	}

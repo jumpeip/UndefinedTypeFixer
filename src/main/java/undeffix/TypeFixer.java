@@ -918,7 +918,7 @@ public final class TypeFixer {
 	private DataType disproved(Key k, DataType old, SourceType src, Function f) {
 		DataType t = src != SourceType.ANALYSIS || libraryFunctions.contains(f.getEntryPoint()) ? null : texts.get(k);
 		if (t == null || old.getLength() != t.getLength() || Types.isOpen(old)) return null;
-		if (old instanceof AbstractIntegerDataType) return t;
+		if (old instanceof AbstractIntegerDataType || Types.isGenericPointer(old)) return t;
 		return old instanceof TypeDef d && d.getName().startsWith("H") && Types.isPointer(d) ? t : null;
 	}
 
