@@ -65,11 +65,21 @@ def verdict(got, want):
     return "right" if g[1] == w[1] else "wrong size"
 
 
-def accuracy(d, truth, verbose):
+def untyped(a, truth, base):
+    """A symbol without a type in the PDB (Rust's precompiled std has only line tables): Ghidra makes it
+    void f(void). Taken as such when Ghidra found more without the PDB; such functions cannot be judged."""
+    t = truth["F"][a]
+    if t[2] != "void:0::void" or len(t) > 3 or base is None or a not in base["D"]:
+        return False
+    b = base["D"][a]
+    return len(b) > 1 or not b[0].startswith("void")
+
+
+def accuracy(d, truth, verbose, base=None):
     """Judged on what the decompiler shows, which includes everything committed."""
     r = {"params": collections.Counter(), "return": collections.Counter()}
     for a, t in truth["F"].items():
-        if t[1] != "IMPORTED" or a not in d["D"] or a not in truth["D"]:
+        if t[1] != "IMPORTED" or a not in d["D"] or a not in truth["D"] or untyped(a, truth, base or d):
             continue
         g, w = d["D"][a], truth["D"][a]
         name = t[0]
@@ -94,7 +104,7 @@ def resolved(base, fix, truth, verbose):
     """What became of the values the decompiler showed as undefined before, and what got worse."""
     was, worse = collections.Counter(), collections.Counter()
     for a, t in truth["F"].items():
-        if t[1] != "IMPORTED" or any(a not in d["D"] for d in (base, fix, truth)):
+        if t[1] != "IMPORTED" or any(a not in d["D"] for d in (base, fix, truth)) or untyped(a, truth, base):
             continue
         b, f, w = base["D"][a], fix["D"][a], truth["D"][a]
         if not len(b) == len(f) == len(w):
@@ -110,24 +120,32 @@ def resolved(base, fix, truth, verbose):
     return was, worse
 
 
-tag, verbose = sys.argv[1], "-v" in sys.argv
-base, fix, truth = (load(tag, m) for m in ("base", "fix", "truth"))
-b, f = counts(base), counts(fix)
-print(f"== {tag}: {len(fix['F'])} functions")
-for k in f | b:
-    print(f"  {k:28} {b[k]:6} -> {f[k]:6}")
-print(f"  {'defined data':28} {len(base['G']):6} -> {len(fix['G']):6}")
-if truth:
-    for what in ("params", "return"):
-        rb, rf = accuracy(base, truth, False)[what], accuracy(fix, truth, False)[what]
-        print(f"  {what} against PDB (baseline -> fixed)")
-        for k in sorted(rb | rf):
-            print(f"    {k:26} {rb[k]:6} -> {rf[k]:6}")
-    was, moved = resolved(base, fix, truth, verbose)
-    n = sum(was.values())
-    print(f"  {n} values shown as undefined before and known from the PDB became")
-    for k, v in was.most_common():
-        print(f"    {k:26} {v:6}  {100 * v / n:5.1f}%")
-    print("  values that had a type before and changed")
-    for k, v in moved.most_common():
-        print(f"    {v:5}  {k}")
+def main():
+    tag, verbose = sys.argv[1], "-v" in sys.argv
+    base, fix, truth = (load(tag, m) for m in ("base", "fix", "truth"))
+    b, f = counts(base), counts(fix)
+    print(f"== {tag}: {len(fix['F'])} functions")
+    for k in f | b:
+        print(f"  {k:28} {b[k]:6} -> {f[k]:6}")
+    print(f"  {'defined data':28} {len(base['G']):6} -> {len(fix['G']):6}")
+    if truth:
+        n = sum(untyped(a, truth, base) for a, t in truth["F"].items() if t[1] == "IMPORTED")
+        if n:
+            print(f"  {n} functions without a type in the PDB/DWARF, not judged")
+        for what in ("params", "return"):
+            rb, rf = accuracy(base, truth, False, base)[what], accuracy(fix, truth, False, base)[what]
+            print(f"  {what} against PDB (baseline -> fixed)")
+            for k in sorted(rb | rf):
+                print(f"    {k:26} {rb[k]:6} -> {rf[k]:6}")
+        was, moved = resolved(base, fix, truth, verbose)
+        n = sum(was.values())
+        print(f"  {n} values shown as undefined before and known from the PDB became")
+        for k, v in was.most_common():
+            print(f"    {k:26} {v:6}  {100 * v / n:5.1f}%")
+        print("  values that had a type before and changed")
+        for k, v in moved.most_common():
+            print(f"    {v:5}  {k}")
+
+
+if __name__ == "__main__":
+    main()

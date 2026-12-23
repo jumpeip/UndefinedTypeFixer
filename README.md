@@ -206,6 +206,12 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 throwaway profile: `-Mode base`, `-Mode truth`, then `-Mode quick`; `python test/score.py <tag>` and
 `test/structs.py <tag>` compare them, `test/methods.py <tag>` scores methods. `test/gcc_methods.py <tag> <elf>` scores a
 stripped GCC program against the unstripped one.
+`test/build_clang.ps1` builds the same samples with clang-cl, and `test/build_rust_go.sh` builds a Rust (MSVC, with PDB) and
+a Go program (x64 and 386, with DWARF); `score.py` skips functions the PDB has no type for (Rust's precompiled std).
+Ghidra's DWARF import does not follow Go's calling convention, so Go programs are scored by `test/gosig.sh <tag>`
+after a `-Mode base` run: `test/gotruth` places every word of the DWARF arguments and results where Go passes it
+(registers on x64, the stack on 386), and `test/goscore.py` compares that with what the decompiler shows there.
+`run_test.ps1 -Option 'Name=value'` sets another analysis option.
 
 `test/make_gdt.sh` writes the two archives and compares their offsets with live processes. `test/teb.sh` checks how FS and
 GS come out with Ghidra's TEB analyzer off, on, and in raw shellcode.

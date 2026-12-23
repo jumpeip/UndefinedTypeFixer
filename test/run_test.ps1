@@ -2,9 +2,10 @@
 # Every tag has its own folder below test\work, so runs with different tags can go in parallel.
 # usage: run_test.ps1 -Exe <file> -Tag <name> [-Mode fix|base|truth] [-Fallback]
 #   -Also <folder> = another installed extension to run with, for example FlirtAnalyzer for Delphi programs
+#   -Option 'Name=value' = another analysis option, for example 'Create Address Tables=false'
 #   quick = apply the extension to the project a -Mode base run left behind (result is tagged fix)
 #   fix = extension on, no PDB   base = extension off, no PDB   truth = extension off, PDB on
-param([string]$Exe, [string]$Tag, [ValidateSet('fix', 'base', 'truth', 'quick')][string]$Mode = 'fix', [switch]$Fallback, [switch]$NoParamId, [switch]$Retype, [string]$Also,
+param([string]$Exe, [string]$Tag, [ValidateSet('fix', 'base', 'truth', 'quick')][string]$Mode = 'fix', [switch]$Fallback, [switch]$NoParamId, [switch]$Retype, [string]$Also, [string[]]$Option,
       [string]$Ghidra = $env:GHIDRA_INSTALL_DIR)
 $ErrorActionPreference = 'Continue'
 if (-not $Ghidra) { throw "Set -Ghidra or GHIDRA_INSTALL_DIR" }
@@ -29,6 +30,7 @@ $opt = @("pdb:$(($Mode -eq 'truth').ToString().ToLower())", "fixer:$(($Mode -eq 
 if ($Mode -eq 'fix') { $opt += "report:$(Join-Path $work 'report.tsv')" }
 if ($NoParamId) { $opt += 'paramid:false' }
 if ($Fallback) { $opt += 'fallback:true' }
+foreach ($o in $Option) { $opt += "opt:$o" }
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $H = Join-Path $Ghidra 'support\analyzeHeadless.bat'
 if ($quick) {
