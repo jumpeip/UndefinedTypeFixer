@@ -1,6 +1,7 @@
 # gosig.sh <tag>...  Go programs: dumps what the decompiler shows, register by register, before (base) and after
 # the fixer (fix), from the project of a run_test.ps1 -Mode base run, then writes the DWARF reference and scores.
-cd "$(dirname "$0")/.."; H="$GHIDRA_INSTALL_DIR/support/analyzeHeadless.bat"; zip=$(ls -t dist/*.zip | head -1)
+# ZIP=<extension zip> picks another build than the newest one in dist.
+cd "$(dirname "$0")/.."; H="$GHIDRA_INSTALL_DIR/support/analyzeHeadless.bat"; zip=${ZIP:-$(ls -t dist/*.zip | head -1)}
 one() {
 	t=$1; for m in base fix; do
 		w=test/work/$t.gosig.$m; rm -rf $w; mkdir -p $w/p $w/s $w/a/ghidra/ghidra_12.2_PUBLIC/Extensions $w/tmp; W=$(cygpath -wa $w)

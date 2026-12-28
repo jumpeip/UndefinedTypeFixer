@@ -58,12 +58,16 @@ final class TypeSolver {
 	private final Map<Address, Integer> minGlobal = new HashMap<>();
 	private final Set<Address> mixedGlobals = new HashSet<>();
 
+	/** Go on 386: size of a stack result, from what its callers read. */
+	private final Map<Key, Integer> resultSize = new HashMap<>();
+
 	TypeSolver(Program program, Map<Address, FunctionFacts> facts) {
 		this.program = program;
 		this.dtm = program.getDataTypeManager();
 		this.ptrSize = program.getDefaultPointerSize();
 		this.facts = facts;
 		for (FunctionFacts f : facts.values()) {
+			f.resultReads.forEach((k, s) -> resultSize.merge(k, s, Math::max));
 			f.usedReturns.forEach((a, s) -> usedReturn.merge(a, s, Math::max));
 			f.globals.forEach((a, s) -> {
 				Integer old = globalSize.merge(a, s, Math::max);
@@ -138,6 +142,12 @@ final class TypeSolver {
 				}
 				break;
 			}
+			case RESULT: {
+				// the decompiler drops the callee's stores, so the callers' reads tell the size
+				Integer n = ff == null ? null : ff.stackResults.get(k.slot());
+				size = n != null ? n : resultSize.getOrDefault(k, 0);
+				break;
+			}
 			case GLOBAL: {
 				Data d = program.getListing().getDefinedDataAt(k.addr());
 				if (d != null && !Types.isUndefined(d.getDataType())) {
@@ -157,7 +167,7 @@ final class TypeSolver {
 		Node n = new Node();
 		n.size = size;
 		// "undefined *" in a signature is no more settled than "undefined4"
-		boolean untyped = Types.isDefaultPointer(db) && k.kind() != Key.Kind.GLOBAL &&
+		boolean untyped = Types.isDefaultPointer(db) && k.kind() != Key.Kind.GLOBAL && k.kind() != Key.Kind.RESULT &&
 			program.getFunctionManager().getFunctionAt(k.addr()).getSignatureSource() == SourceType.ANALYSIS;
 		if (db != null && !Types.isOpen(db) && !untyped && !(db instanceof VoidDataType)) {
 			DataType t = Types.normalize(db, dtm);

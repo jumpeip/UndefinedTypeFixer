@@ -948,7 +948,51 @@ public final class TypeFixer {
 	private TypeSolver solved() {
 		TypeSolver s = new TypeSolver(program, facts);
 		s.solve();
+		guesses = null;
 		return s;
+	}
+
+	/** Go on 386: per stack result, the callers' own guesses for the slot that reads it. */
+	private Map<Key, List<DataType>> guesses;
+
+	private static int kind(DataType t) {
+		DataType b = Types.strip(t);
+		return b instanceof Pointer ? 1 : b instanceof AbstractFloatDataType ? 2 : 0;
+	}
+
+	/**
+	 * Go on 386: the type most callers of a call guessed for one of its stack results, when this slot's own guess
+	 * is of another kind (pointer, integer, float) and at least two callers and most of them agree. Each caller's
+	 * decompile sees only its own use of the value; together they see more. Measured on Go programs against
+	 * their DWARF, the majority is right about two times in three, a single caller's guess about one in two.
+	 */
+	private Choice agreedResult(FunctionFacts ff, HighSymbol s, DataType shown) {
+		Key k = ff.resultOf.get(s.getName());
+		if (k == null) return null;
+		if (guesses == null) {
+			guesses = new HashMap<>();
+			for (FunctionFacts c : facts.values()) {
+				c.resultGuess.forEach((key, t) -> guesses.computeIfAbsent(key, x -> new ArrayList<>()).add(t));
+			}
+		}
+		List<DataType> g = guesses.get(k);
+		if (g == null || g.size() < 2) return null;
+		int[] n = new int[3];
+		for (DataType t : g) n[kind(t)]++;
+		int best = n[1] > n[0] && n[1] > n[2] ? 1 : n[2] > n[0] ? 2 : 0;
+		if (2 * n[best] <= g.size()) return null;                  // no clear majority
+		if (shown != null && !Types.isOpen(shown) && kind(shown) == best) return null;
+		Map<String, Integer> names = new HashMap<>();
+		DataType pick = null;
+		for (DataType t : g) {
+			if (kind(t) != best || t.getLength() != s.getSize()) continue;
+			int c = names.merge(t.getPathName(), 1, Integer::sum);
+			if (pick == null || c > names.get(pick.getPathName())) pick = t;
+		}
+		if (pick == null) return null;
+		Function callee = program.getFunctionManager().getFunctionAt(k.addr());
+		return new Choice(Types.storable(pick, dtm), n[best] + " of " + g.size() + " callers of " +
+			(callee == null ? k.addr() : callee.getName()) + " agree", false);
 	}
 
 	private Set<Address> commit(TypeSolver solver, boolean fallback) throws CancelledException {
@@ -1397,6 +1441,7 @@ public final class TypeFixer {
 
 	private void applyLocals(FunctionFacts ff) {
 		Function f = program.getFunctionManager().getFunctionAt(ff.entry);
+		for (String l : ff.resultLinks) note("LINK", f, l, null, null, "stack result of the call before");
 		// Callee signatures are in the program by now, so this function alone is enough
 		TypeSolver solver = new TypeSolver(program, Map.of(ff.entry, ff));
 		solver.solve();
@@ -1414,10 +1459,16 @@ public final class TypeFixer {
 					}
 					continue;
 				}
-				if (l.name.startsWith("in_") || l.name.startsWith("unaff_") ||
+				String name = l.name;
+				if (l.name.startsWith("in_stack_")) {
+					name = frameSlot(f, l.symbol);         // read in its own frame: a call's result (Go 386)
+					if (name == null) continue;
+				}
+				else if (l.name.startsWith("in_") || l.name.startsWith("unaff_") ||
 					l.name.startsWith("extraout_")) continue;
 				TypeSolver.Result r = l.group == null ? null : solver.get(l.group, cfg.minStrength);
-				Choice c = r != null ? choose(r, null, l.type.getLength(), false, false)
+				Choice agreed = l.name.startsWith("in_stack_") ? agreedResult(ff, l.symbol, null) : null;
+				Choice c = agreed != null ? agreed : r != null ? choose(r, null, l.type.getLength(), false, false)
 						: buffer(l, solver);
 				if (c == null) {
 					c = choose(null, l.type, l.type.getLength(),
@@ -1425,7 +1476,7 @@ public final class TypeFixer {
 				}
 				if (c == null || Types.isGenericPointer(c.type) && Types.isPointer(l.type)) continue;
 				if (c.type.getLength() != l.type.getLength()) continue;
-				if (update(f, l.symbol, l.name, l.type, c)) {
+				if (update(f, l.symbol, name, l.type, c)) {
 					stats.locals++;
 					if (c.bySize) stats.fallback++;
 					done.add(l.symbol);
@@ -1437,11 +1488,33 @@ public final class TypeFixer {
 			for (HighSymbol s : ff.frame) {
 				if (done.contains(s) || Types.isOpen(s.getDataType())) continue;
 				DataType old = openFrameType(f, s);
+				Choice agreed = s.getName().startsWith("in_stack_") ? agreedResult(ff, s, s.getDataType()) : null;
+				String slot = agreed != null ? frameSlot(f, s) : null;
+				if (agreed != null && slot != null) {
+					if (update(f, s, slot, s.getDataType(), agreed)) stats.locals++;
+					continue;
+				}
 				if (old == null) continue;
 				if (update(f, s, s.getName(), old,
 					new Choice(Types.storable(s.getDataType(), dtm), "decompiler", false))) stats.stack++;
 			}
 		}
+	}
+
+	/**
+	 * The name for a stack slot read before it is written, if it lies in the function's own frame and no typed
+	 * variable overlaps it (local_2c for offset -0x2c); null otherwise. Slots above the return address are the
+	 * caller's.
+	 */
+	private static String frameSlot(Function f, HighSymbol s) {
+		VariableStorage st = s.getStorage();
+		if (st == null || !st.isStackStorage() || st.getStackOffset() >= 0) return null;
+		for (Variable v : f.getAllVariables()) {
+			if (v.isStackVariable() && v.getVariableStorage().intersects(st) && !Types.isOpen(v.getDataType())) {
+				return null;
+			}
+		}
+		return "local_" + Integer.toHexString(-st.getStackOffset());
 	}
 
 	/** Type of the undefined frame variables s would replace; null if it would hit a typed one. */

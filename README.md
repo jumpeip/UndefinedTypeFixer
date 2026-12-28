@@ -197,6 +197,12 @@ places, 79% to 97% of the uses are the same real structure (worst: x86 without P
 - Functions that read registers which are neither parameters nor set are skipped, because their
   parameter list is unreliable. In Go programs with an unrecognized runtime that is most functions.
 - Stack frame variables the decompiler never shows (saved registers, spills) stay undefined.
+- Go on 386 returns results on the stack, and Ghidra's decompiler drops the stores to them: callers read the results
+  back as in_stack_ values. Each such read is linked to the call before it, and where most callers of a function
+  agree on the kind of a result (pointer, integer, float), the others take that type. Results whose callers do not
+  agree, or that only one caller reads, keep what the decompiler made of them.
+- In 64-bit Windows programs the in_stack_ values left are mostly arguments a caller does not store because the
+  function never reads them (whole-program optimization); they are real parameters and stay.
 - Arguments to functions that never return (panics, aborts) are not used as evidence: callers often pass whatever the
   registers hold, as Go's bounds-check panics do. Values only passed there stay undefined.
 - Not a limit of this extension: on a large 64-bit Delphi 12 program (14 MB), Ghidra's own "Create Address Tables"

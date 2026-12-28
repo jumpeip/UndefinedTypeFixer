@@ -89,6 +89,15 @@ final class FunctionFacts {
 	final Set<Address> callees = new HashSet<>();
 	/** Largest size in which a call result is really used, by callee. */
 	final Map<Address, Integer> usedReturns = new HashMap<>();
+	/** Go on 386 returns on the stack: offset above the return address -> size of what this function stores there. */
+	final Map<Integer, Integer> stackResults = new TreeMap<>();
+	/** Go on 386: in_stack_ reads of this function linked to the result of the call before them. */
+	final List<String> resultLinks = new ArrayList<>(0);
+	/** Go on 386: in_stack_ symbol name -> the call result it reads, and the size read of each. */
+	final Map<String, Key> resultOf = new HashMap<>(0);
+	final Map<Key, Integer> resultReads = new HashMap<>(0);
+	/** Go on 386: the type the decompiler guessed for each linked slot, from this function alone. */
+	final Map<Key, DataType> resultGuess = new HashMap<>(0);
 	/** Callees whose result is only passed on as this function's own result. */
 	final Set<Address> forwarded = new HashSet<>();
 	/** Globals without a defined type seen here, with access size. */
@@ -236,6 +245,9 @@ final class FunctionFacts {
 			});
 		}
 		for (PcodeOpAST op : ops) visit(op);
+		if (ptrSize == 4 && "golang".equals(program.getCompilerSpec().getCompilerSpecID().getIdAsString())) {
+			stackResults(ops);
+		}
 		prototype(ops);
 		symbols(ops, keepSymbols);
 		records = RecordFacts.extract(program, entry, ops,
@@ -772,6 +784,85 @@ final class FunctionFacts {
 			else if (n > 0) usedReturns.merge(callee, n, Math::max);
 			value(out, Key.ret(callee), "result used");
 		}
+	}
+
+	/**
+	 * Go's ABI0 on 386 passes arguments and results on the stack: the callee stores its results after its
+	 * arguments, and the caller reads them back from its own frame after the call. The decompiler only knows a
+	 * return in EAX, so the stores look like writes to the caller's frame and the reads like in_stack_ values.
+	 * Both are linked here to the callee's result slot, Key.result(callee, offset above its return address).
+	 */
+	private void stackResults(List<PcodeOpAST> ops) {
+		// stores: what this function returns
+		for (PcodeOpAST op : ops) {
+			Varnode out = op.getOutput();
+			if (out == null || !out.getAddress().isStackAddress() || op.getOpcode() == PcodeOp.INDIRECT) continue;
+			long off = out.getAddress().getOffset();
+			if (off <= 0 || off >= 0x10000 || !whole(out)) continue;
+			stackResults.merge((int) off, out.getSize(), Math::max);
+			Varnode val = op.getOpcode() == PcodeOp.COPY ? op.getInput(0) : out;
+			value(val, Key.result(entry, (int) off), "returned");
+		}
+		// reads: results of the call before them
+		ghidra.app.cmd.function.CallDepthChangeInfo depth = null;
+		for (Iterator<HighSymbol> it = hf.getLocalSymbolMap().getSymbols(); it.hasNext();) {
+			HighSymbol s = it.next();
+			if (!s.getName().startsWith("in_stack_") || s.getHighVariable() == null) continue;
+			VariableStorage st = s.getStorage();
+			if (st == null || !st.isStackStorage() || st.getStackOffset() >= 0) continue;
+			Set<Key> linked = new HashSet<>();
+			for (Varnode v : s.getHighVariable().getInstances()) {
+				for (Iterator<PcodeOp> uses = v.getDescendants(); uses.hasNext();) {
+					PcodeOp use = uses.next();
+					// Go's stack check loops back to the entry: the slot comes in through a MULTIEQUAL there
+					if (use.getOpcode() == PcodeOp.MULTIEQUAL || use.getOpcode() == PcodeOp.INDIRECT) continue;
+					PcodeOp call = callBefore(use);
+					if (call == null) continue;
+					Function callee = callee((PcodeOpAST) call);
+					if (callee == null || callee.hasNoReturn()) continue;
+					if (depth == null) {
+						try {
+							depth = new ghidra.app.cmd.function.CallDepthChangeInfo(hf.getFunction(), ghidra.util.task.TaskMonitor.DUMMY);
+						}
+						catch (Exception e) {
+							return;
+						}
+					}
+					int d = depth.getDepth(call.getSeqnum().getTarget());
+					if (d == Function.UNKNOWN_STACK_DEPTH_CHANGE || d == Function.INVALID_STACK_DEPTH_CHANGE || d >= 0) continue;
+					int rel = st.getStackOffset() - d + ptrSize;    // where the callee sees it
+					if (rel <= 0) continue;
+					Key k = Key.result(callee.getEntryPoint(), rel);
+					if (!linked.add(k)) continue;
+					resultReads.merge(k, s.getSize(), Math::max);
+					value(v, k, "result used");
+					resultLinks.add(st.getStackOffset() + " " + k);
+					// one result per slot; a slot read after different calls says nothing on its own
+					if (linked.size() == 1) {
+						resultOf.put(s.getName(), k);
+						if (!Types.isOpen(s.getDataType())) resultGuess.put(k, s.getDataType());
+					}
+					else {
+						resultOf.remove(s.getName());
+						resultGuess.remove(k);
+					}
+				}
+			}
+		}
+	}
+
+	/** The direct call last before use in its block; null if there is none or an indirect call is later. */
+	private static PcodeOp callBefore(PcodeOp use) {
+		PcodeBlockBasic b = use.getParent();
+		if (b == null) return null;
+		PcodeOp last = null;
+		for (Iterator<PcodeOp> ops = b.getIterator(); ops.hasNext();) {
+			PcodeOp o = ops.next();
+			if (o == use) return last;
+			if (o.getOpcode() == PcodeOp.CALL) last = o;
+			else if (o.getOpcode() == PcodeOp.CALLIND) last = null;
+		}
+		return null;
 	}
 
 	private void deref(Varnode ptr, Varnode val) {
